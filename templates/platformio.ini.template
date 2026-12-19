@@ -1,0 +1,22 @@
+; Copy as platformio.ini beside the generated sketch and its sources.
+[platformio]
+src_dir = .
+
+[env]
+framework = arduino
+monitor_speed = 115200
+build_unflags = -std=gnu++11
+build_flags = -std=gnu++17
+
+[env:uno]
+platform = atmelavr
+board = uno
+
+[env:megaatmega2560]
+platform = atmelavr
+board = megaatmega2560
+
+[env:esp32dev]
+platform = espressif32
+board = esp32dev
+build_flags = ${env.build_flags} -DSC_ENABLE_ESP32_FREERTOS
