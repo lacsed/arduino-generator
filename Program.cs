@@ -1,9 +1,6 @@
 ﻿using System;
 using System.Collections.Generic;
 using System.Linq;
-using System.Numerics;
-using System.Text;
-using System.Threading.Tasks;
 using UltraDES;
 using System.IO;
 
@@ -53,8 +50,6 @@ namespace PFC_Final
                 new Transition(SB1, b1, SB2),
                 new Transition(SB2, a2, SB1)
               }, SB1, "E");
-
-            var Planta = G1.ParallelCompositionWith(G2);
 
             var Supervisor = DeterministicFiniteAutomaton.MonolithicSupervisor(
                     new[] { G1, G2 },
@@ -201,16 +196,19 @@ namespace PFC_Final
 
 
 
-            List<DeterministicFiniteAutomaton> supervisor = new List<DeterministicFiniteAutomaton>();
-            List<DeterministicFiniteAutomaton> planta = new List<DeterministicFiniteAutomaton>();
-
-            planta.Add(G1);
-            planta.Add(G2);
-
-            supervisor.Add(Supervisor);
-
-            INOGenerator.ConvertDEStoINO(planta, supervisor);
-
+            var planta = new List<DeterministicFiniteAutomaton> { G1, G2 };
+            var supervisor = new List<DeterministicFiniteAutomaton> { Supervisor };
+            var options = new GeneratorOptions
+            {
+                OutputDirectory = args.Length > 0 ? args[0] : "GeneratedSketch",
+                Target = TargetBoard.Auto,
+                DefaultTriggerMode = TriggerMode.Rising,
+                DefaultDebounceMs = 20,
+                ControllablePriorityPolicy = PriorityPolicy.DeterministicPriority,
+                ControllablePriorityOrder = new List<string> { "a2", "a1" }
+            };
+            INOGenerator.ConvertDEStoINO(planta, supervisor, options);
+            Console.WriteLine("Sketch: " + Path.GetFullPath(options.OutputDirectory));
         }
 
         private static void FSM(out List<DeterministicFiniteAutomaton> plants, out List<DeterministicFiniteAutomaton> specs)
