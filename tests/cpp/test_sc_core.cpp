@@ -128,6 +128,43 @@ void testEdges() {
     assert(!scInputUpdate(ch, true, 0));
 }
 
+void testBootPolicies() {
+    ScInputChannel ch{};
+    for (auto mode : {ScTriggerMode::Rising, ScTriggerMode::Falling,
+                      ScTriggerMode::LevelHigh, ScTriggerMode::LevelLow}) {
+        const bool active = mode == ScTriggerMode::Rising || mode == ScTriggerMode::LevelHigh;
+        scInputInit(ch, mode, 2, active, 10);
+        assert(ch.bootPolicy == SC_BOOT_IGNORE_UNTIL_RELEASED);
+        assert(!ch.pending && !scInputHasBootFault(ch));
+        assert(!scInputPollEdge(ch, active, 11));
+        assert(!scInputPollEdge(ch, !active, 12));
+        assert(!scInputPollEdge(ch, active, 13));  // Bounce is not a release.
+        assert(!scInputPollEdge(ch, !active, 14));
+        assert(!scInputPollEdge(ch, !active, 16));
+        assert(!scInputPollEdge(ch, active, 17));
+        assert(scInputPollEdge(ch, active, 19));
+
+        scInputInit(ch, mode, 0, active, 20, SC_BOOT_EMIT_IF_ACTIVE);
+        assert(ch.pending && !scInputHasBootFault(ch));
+        assert(scInputPollEdge(ch, active, 21));
+        scInputAckEdge(ch);
+        assert(!scInputPollEdge(ch, !active, 22));
+
+        scInputInit(ch, mode, 0, active, 30, SC_BOOT_FAULT_IF_ACTIVE);
+        assert(!ch.pending && scInputHasBootFault(ch));
+        assert(!scInputPollEdge(ch, active, 31));
+        assert(!scInputPollEdge(ch, !active, 32));
+        assert(scInputHasBootFault(ch));
+
+        for (auto policy : {SC_BOOT_IGNORE_UNTIL_RELEASED, SC_BOOT_EMIT_IF_ACTIVE,
+                            SC_BOOT_FAULT_IF_ACTIVE}) {
+            scInputInit(ch, mode, 0, !active, 40, policy);
+            assert(!ch.pending && !scInputHasBootFault(ch));
+            assert(scInputPollEdge(ch, active, 41));
+        }
+    }
+}
+
 #if SC_NUM_EVENTS >= 4
 
 void testQueue() {
@@ -313,6 +350,12 @@ void testEffectiveEnabledSet() {
 }
 
 unsigned safeCalls;
+ScSafeReason safeReason;
+
+void onSafeOutputs(ScSafeReason reason) {
+    ++safeCalls;
+    safeReason = reason;
+}
 
 void testSupervisorDesync() {
     const ScEventId input = 0, command = 1;
@@ -332,7 +375,7 @@ void testSupervisorDesync() {
         nullptr, nullptr, nullptr, offsets, events, targets};
     ScAutomaton plant(&plantDesc), supervisor(&supDesc);
     auto config = onePerStep;
-    config.onSafeOutputs = [] { ++safeCalls; };
+    config.onSafeOutputs = onSafeOutputs;
     config.onEventExecuted = recordEvent;
     ScEngine engine(&plant, 1, &supervisor, 1, outputs, inputs, config);
     safeCalls = 0;
@@ -343,6 +386,8 @@ void testSupervisorDesync() {
     assert(engine.step(10) == 1);
     assert(plant.currentState() == 1 && supervisor.currentState() == 0);
     assert(engine.isSupervisorFaulted() && engine.supervisorFaultCount() == 1);
+    assert(engine.lastSafeReason() == SC_SAFE_SUPERVISOR_DESYNC && safeReason == SC_SAFE_SUPERVISOR_DESYNC);
+    assert(plant.stateEnteredAtMs() == 10 && supervisor.stateEnteredAtMs() == 0);
     assert(safeCalls == 1 && engine.impossibleEventCount() == 0);
 
     assert(engine.requestControllable(command));
@@ -351,6 +396,7 @@ void testSupervisorDesync() {
     assert((executed == Events{{input, 10}}));
     assert(safeCalls == 1);
     engine.clearFault();
+    assert(engine.lastSafeReason() == SC_SAFE_NONE);
     assert(!engine.isSupervisorFaulted() && engine.supervisorFaultCount() == 1);
     assert(engine.step(12) == 1);  // Pending command is now eligible.
     assert(plant.currentState() == 0 && supervisor.currentState() == 1);
@@ -368,6 +414,177 @@ void testSupervisorDesync() {
     assert(engine.enqueueUncontrollable(input));
     assert(engine.step(15) == 1 && supervisor.currentState() == 0);
     assert(!engine.isSupervisorFaulted() && safeCalls == 2);
+}
+
+void testDynamicPolicy() {
+    // e0 is physical, e1 and e3 are eligible, e2 is vetoed by the supervisor.
+    const ScEventMask alphabet{{0x0f}}, inputs{{1}}, outputs{{0x0e}}, allowed{{0x0b}};
+    const auto plantDesc = singleState(alphabet, alphabet);
+    const auto supDesc = singleState(alphabet, allowed);
+    ScAutomaton plant(&plantDesc), supervisor(&supDesc);
+    static ScEventId pick;
+    static unsigned calls;
+    static uint32_t timestamp;
+    static ScEventMask seen;
+    const auto choose = [](const ScEventMask& candidates, const ScEngine& engine, uint32_t nowMs) {
+        assert(engine.plantCount() == 1 && engine.plantState(0) == 0);
+        assert(engine.supervisorCount() == 1 && engine.supervisorState(0) == 0);
+        ++calls;
+        timestamp = nowMs;
+        seen = candidates;
+        return pick;
+    };
+    const ScEventId order[] = {3, 1};  // Invalid picks must not use this order.
+    const ScEngineConfig config{ScPriorityPolicy::DynamicPolicy, 1, order, 2, recordEvent,
+                                nullptr, choose};
+    ScEngine engine(&plant, 1, &supervisor, 1, outputs, inputs, config);
+    engine.reset();
+    executed.clear();
+    calls = 0;
+    assert(engine.requestControllable(2));
+    assert(engine.step(9) == 0 && calls == 0);
+    engine.setControllableRequests(alphabet);
+    pick = SC_INVALID_EVENT;
+    assert(engine.step(10) == 0 && calls == 1 && timestamp == 10);
+    const ScEventMask expected{{0x0a}};
+    assert(scMaskEqual(seen, expected) && engine.invalidPolicyPickCount() == 0);
+    pick = 3;
+    assert(engine.step(11) == 1 && calls == 2 && timestamp == 11);
+    assert(scMaskEqual(seen, expected) && engine.invalidPolicyPickCount() == 0);
+    assert(engine.step(12) == 1);  // e3 no longer requested; fall back to e1.
+    const ScEventMask onlyOne{{2}};
+    assert(scMaskEqual(seen, onlyOne) && engine.invalidPolicyPickCount() == 1);
+    engine.setControllableRequests(outputs);
+    pick = 2;
+    assert(engine.step(13) == 1 && engine.invalidPolicyPickCount() == 2);
+    engine.setControllableRequests(outputs);
+    assert((executed == Events{{3, 11}, {1, 12}, {1, 13}}));
+    // At full ID capacity the sentinel is the only non-event value.
+    if (SC_NUM_EVENTS < SC_INVALID_EVENT) {
+        pick = static_cast<ScEventId>(SC_NUM_EVENTS);
+        assert(engine.step(14) == 1 && engine.invalidPolicyPickCount() == 3);
+        assert(executed.back() == Events::value_type(1, 14));
+    }
+    engine.reset();
+    assert(engine.invalidPolicyPickCount() == 0);
+}
+
+void testArming() {
+    const ScEventMask alphabet{{3}}, inputs{{1}}, outputs{{2}};
+    uint8_t rows[2 * SC_EVENT_BYTES] = {3};
+    rows[SC_EVENT_BYTES] = 3;
+    const ScAutomatonDesc desc{2, 0, alphabet.bytes, rows,
+        [](ScStateId state, ScEventId) -> ScStateId { return 1 - state; },
+        nullptr, nullptr, nullptr};
+    ScAutomaton plant(&desc);
+    constexpr ScEngineConfig config{ScPriorityPolicy::RoundRobin, 0, nullptr, 0, nullptr, onSafeOutputs};
+    ScEngine engine(&plant, 1, nullptr, 0, outputs, inputs, config);
+    safeCalls = 0;
+    assert(engine.isArmed() && engine.lastSafeReason() == SC_SAFE_NONE);
+    assert(engine.requestControllable(1));
+    engine.disarm();
+    assert(!engine.isArmed() && engine.lastSafeReason() == SC_SAFE_MANUAL_DISARM);
+    assert(safeCalls == 1 && safeReason == SC_SAFE_MANUAL_DISARM);
+    engine.arm();
+    assert(engine.isArmed() && engine.lastSafeReason() == SC_SAFE_NONE);
+    assert(engine.step(1) == 0);
+
+    engine.triggerEmergencyStop();
+    assert(!engine.isArmed() && engine.lastSafeReason() == SC_SAFE_EMERGENCY_STOP);
+    assert(safeCalls == 2 && safeReason == SC_SAFE_EMERGENCY_STOP);
+    engine.clearFault();
+    assert(!engine.isArmed() && engine.lastSafeReason() == SC_SAFE_EMERGENCY_STOP);
+    engine.setControllableRequests(outputs);
+    assert(engine.enqueueUncontrollable(0));
+    assert(engine.step(2) == 1 && engine.plantState(0) == 1);
+    assert(engine.step(3) == 0);
+    engine.arm();
+    assert(engine.step(4) == 0);
+    assert(engine.requestControllable(1));
+    assert(engine.step(5) == 1 && engine.plantState(0) == 0);
+
+    ScInputChannel ch{};
+    scInputInit(ch, ScTriggerMode::Falling, 0, false, 6, SC_BOOT_FAULT_IF_ACTIVE);
+    if (scInputHasBootFault(ch)) engine.disarm(SC_SAFE_BOOT_UNSAFE);
+    engine.reset(false, 6);
+    assert(!engine.isArmed() && engine.lastSafeReason() == SC_SAFE_BOOT_UNSAFE);
+    assert(safeCalls == 3 && safeReason == SC_SAFE_BOOT_UNSAFE);
+}
+
+void testStateTimeouts() {
+    const ScEventMask monitored{{7}}, other{{8}}, inputs{{0x0d}}, outputs{{2}};
+    uint8_t rows[2 * SC_EVENT_BYTES] = {7};
+    rows[SC_EVENT_BYTES] = 7;
+    const ScAutomatonDesc desc{2, 0, monitored.bytes, rows,
+        [](ScStateId state, ScEventId id) -> ScStateId { return id == 0 ? 1 - state : state; },
+        nullptr, nullptr, nullptr};
+    const auto otherDesc = singleState(other, other);
+    ScAutomaton plants[]{ScAutomaton(&otherDesc), ScAutomaton(&desc)};
+    constexpr ScStateId unmatched = SC_MAX_STATES > 255 ? 256 : 2;
+    static const ScStateTimeoutRule rules[] SC_PROGMEM = {
+        {0, 0, 2},  // Out of bounds.
+        {0, unmatched, 1},  // In wide models the low byte alone would match state 0.
+        {32, 0, 1}, {70000, 1, 1}
+    };
+    constexpr ScEngineConfig config{ScPriorityPolicy::RoundRobin, 1, nullptr, 0, nullptr,
+                                    onSafeOutputs, nullptr, ScRequestPolicy::Latched, rules, 4};
+    ScEngine engine(plants, 2, nullptr, 0, outputs, inputs, config);
+    safeCalls = 0;
+    engine.reset(false, 0xfffffff0U);
+    assert(plants[1].stateEnteredAtMs() == 0xfffffff0U);
+    assert(engine.step(0x0f) == 0 && !engine.isSupervisorFaulted());
+    assert(engine.requestControllable(1));
+    assert(engine.stepWithIngress(0x10, nullptr) == 0 && engine.isSupervisorFaulted());
+    assert(engine.lastSafeReason() == SC_SAFE_STATE_TIMEOUT);
+    assert(safeCalls == 1 && safeReason == SC_SAFE_STATE_TIMEOUT);
+    assert(engine.step(0x11) == 0 && safeCalls == 1);
+    assert(engine.enqueueUncontrollable(0));
+    assert(engine.step(0x12) == 1 && engine.plantState(1) == 1);
+    assert(engine.isSupervisorFaulted());
+    engine.clearFault();
+    assert(!engine.isSupervisorFaulted() && engine.lastSafeReason() == SC_SAFE_NONE);
+
+    engine.reset(false, 100);
+    assert(engine.enqueueUncontrollable(2));  // Participating self-loop.
+    assert(engine.step(131) == 1 && plants[1].stateEnteredAtMs() == 131);
+    assert(engine.enqueueUncontrollable(3));  // Only the other plant progresses.
+    assert(engine.step(162) == 1 && !engine.isSupervisorFaulted());
+    assert(plants[0].stateEnteredAtMs() == 162 && plants[1].stateEnteredAtMs() == 131);
+    assert(engine.step(163) == 0 && engine.isSupervisorFaulted() && safeCalls == 2);
+
+    engine.reset(false, 200);
+    assert(engine.enqueueUncontrollable(0));
+    assert(engine.step(231) == 1 && plants[1].stateEnteredAtMs() == 231);
+    assert(engine.step(70230) == 0 && !engine.isSupervisorFaulted());
+    assert(engine.step(70231) == 0 && engine.isSupervisorFaulted() && safeCalls == 3);
+    engine.disarm();
+    engine.arm();
+    assert(!engine.isArmed());  // A latched fault blocks arming.
+    engine.clearFault();
+    assert(engine.step(70232) == 0 && !engine.isSupervisorFaulted());
+    assert(safeCalls == 4 && safeReason == SC_SAFE_MANUAL_DISARM);
+}
+
+void testRequestExpiration() {
+    const ScEventMask alphabet{{7}}, inputs{{1}}, outputs{{6}};
+    const auto desc = singleState(alphabet, alphabet);
+    ScAutomaton plant(&desc);
+    for (auto policy : {ScRequestPolicy::Latched, ScRequestPolicy::SingleCycle}) {
+        auto config = onePerStep;
+        config.requestPolicy = policy;
+        ScEngine engine(&plant, 1, nullptr, 0, outputs, inputs, config);
+        engine.reset();
+        engine.setControllableRequests(outputs);
+        assert(engine.enqueueUncontrollable(0));
+        assert(engine.stepWithIngress(1, nullptr) == 1);
+        assert(engine.step(2) == (policy == ScRequestPolicy::Latched));
+        engine.setControllableRequests(outputs);
+        assert(engine.step(3) == 1);
+        assert(engine.step(4) == (policy == ScRequestPolicy::Latched));
+        engine.setControllableRequests(outputs);
+        engine.clearAllControllableRequests();
+        assert(engine.step(5) == 0);
+    }
 }
 
 void testFifoAndCap() {
@@ -675,6 +892,7 @@ int main() {
     testBitset();
     testFindNextSetBit();
     testEdges();
+    testBootPolicies();
 #if SC_NUM_EVENTS >= 16
     testCsrTransitions();
 #endif
@@ -686,6 +904,10 @@ int main() {
     testSupervisorComposition();
     testEffectiveEnabledSet();
     testSupervisorDesync();
+    testDynamicPolicy();
+    testArming();
+    testStateTimeouts();
+    testRequestExpiration();
     testFifoAndCap();
     testRetryEdgeOnFullQueue();
     testScheduling();

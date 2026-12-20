@@ -144,7 +144,7 @@ public class GeneratedModelTests : GeneratorTest
         {
             var hooks = Read(file);
             Assert.DoesNotContain("userOnLoop_supervisor_", hooks);
-            Assert.Contains("void scUserOnSafeOutputs()", hooks);
+            Assert.Contains("void scUserOnSafeOutputs(ScSafeReason reason)", hooks);
         }
     }
 

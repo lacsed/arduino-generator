@@ -4,7 +4,7 @@ using UltraDES;
 
 namespace ArduinoGenerator.Tests;
 
-public class SketchExecutionTests : GeneratorTest
+public class SketchExecutionTests : SketchTest
 {
     [Theory]
     [InlineData(TargetBoard.Auto, "host")]
@@ -46,6 +46,14 @@ public class SketchExecutionTests : GeneratorTest
         plants.Add(new DeterministicFiniteAutomaton(new[] { new Transition(idle, sensor, busy) }, idle, "Sensor"));
         INOGenerator.ConvertDEStoINO(plants, supervisors, Options);
 
+        await RunSketch(board, standard, "UserHooks.cpp", Path.Combine(AppContext.BaseDirectory, "test_sketch.cpp"));
+    }
+}
+
+public abstract class SketchTest : GeneratorTest
+{
+    protected async Task RunSketch(string board, string standard, params string[] harness)
+    {
         var mocks = FindMocks();
         var localMocks = Path.Combine(Directory.GetParent(mocks)!.Parent!.FullName, "ArduinoGenerator.Tests", "mocks");
         var flags = new List<string> { standard, "-Wall", "-Wextra", "-Werror", "-I." };
@@ -55,13 +63,12 @@ public class SketchExecutionTests : GeneratorTest
             flags.Add($"-I{mocks}");
         }
         else if (board != "host") flags.Add($"-I{Path.Combine(mocks, board)}");
-        if (target is TargetBoard.Esp32C3 or TargetBoard.Esp32C6 or TargetBoard.Esp32H2)
+        if (Options.Target is TargetBoard.Esp32C3 or TargetBoard.Esp32C6 or TargetBoard.Esp32H2)
             flags.AddRange(["-include", Path.Combine(localMocks, "RiscV.h")]);
 
-        var harness = Path.Combine(AppContext.BaseDirectory, "test_sketch.cpp");
         var binary = OutputPath("test_sketch");
-        flags.AddRange(["-x", "c++", "Factory.ino", "ScGeneratedModel.cpp", "UserHooks.cpp",
-            "ScCore.cpp", "Automaton.cpp", "ScEsp32Runner.cpp", harness, "-o", binary]);
+        flags.AddRange(["-x", "c++", "Factory.ino", "ScGeneratedModel.cpp",
+            "ScCore.cpp", "Automaton.cpp", "ScEsp32Runner.cpp", .. harness, "-o", binary]);
         await Run("g++", flags.ToArray());
         await Run(binary);
     }

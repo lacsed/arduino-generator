@@ -26,6 +26,26 @@ public abstract class GeneratorTest : IDisposable
         INOGenerator.ConvertDEStoINO(plants, supervisors, Options);
     }
 
+    protected static (List<Dfa> Plants, Dfa Supervisor) TransferLine()
+    {
+        var start1 = new Event("start1", Controllability.Controllable);
+        var start2 = new Event("start2", Controllability.Controllable);
+        var finish1 = new Event("finish1", Controllability.Uncontrollable);
+        var finish2 = new Event("finish2", Controllability.Uncontrollable);
+
+        static Dfa Machine(string name, Event start, Event finish)
+        {
+            var idle = new State(name + " idle", Marking.Marked);
+            var busy = new State(name + " busy", Marking.Unmarked);
+            return new Dfa(new[] { new Transition(idle, start, busy), new Transition(busy, finish, idle) }, idle, name);
+        }
+
+        List<Dfa> plants = [Machine("M1", start1, finish1), Machine("M2", start2, finish2)];
+        // Finishing M1 fills the only slot; starting M2 empties it.
+        var buffer = Machine("Buffer", finish1, start2);
+        return (plants, Dfa.MonolithicSupervisor(plants, new[] { buffer }, true));
+    }
+
     // Also exercised by test_sketch.cpp: PlantB needs a sensor edge before the
     // shared event can fire, and each supervisor blocks a different action.
     protected static (List<Dfa> Plants, List<Dfa> Supervisors) Interlocks()

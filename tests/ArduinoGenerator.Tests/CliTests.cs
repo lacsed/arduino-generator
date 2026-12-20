@@ -96,6 +96,32 @@ public class CliTests : GeneratorTest
             machine => Assert.Equal("CsrDerived", machine.GetProperty("SelectedCompression").GetString()));
     }
 
+    [Theory]
+    [InlineData("analyze", "ultrades")]
+    [InlineData("analyze", "auto")]
+    [InlineData("generate", "ultrades")]
+    [InlineData("generate", "auto")]
+    public async Task ReductionReportsVerifiedTransferLineWithoutPublishing(string command, string mode)
+    {
+        var (plants, controller) = TransferLine();
+        Dfa.ToJsonFile(plant, plants.ToArray());
+        Dfa.ToJsonFile(supervisor, controller);
+        string[] generation = command == "generate" ? ["--dry-run", "--out", Options.OutputDirectory] : [];
+        var result = await Run([command, "--plant", plant, "--supervisor", supervisor,
+            "--reduce", mode, "--report", "json", .. generation]);
+
+        Assert.True(result.ExitCode == 0, result.Error);
+        Assert.False(Directory.Exists(Options.OutputDirectory));
+        using var json = JsonDocument.Parse(result.Output);
+        var report = json.RootElement;
+        Assert.True(report.GetProperty("IsValid").GetBoolean());
+        var entry = Assert.Single(report.GetProperty("SupervisorReductions").EnumerateArray());
+        Assert.True(entry.GetProperty("Applied").GetBoolean(), entry.GetProperty("Note").GetString());
+        Assert.Equal(6, entry.GetProperty("OriginalStates").GetInt32());
+        Assert.Equal(2, entry.GetProperty("ReducedStates").GetInt32());
+        Assert.True(entry.GetProperty("FlashBytesSaved").GetInt64() >= 0);
+    }
+
     [Fact]
     public async Task GenerateWritesEsp32SketchAndHonorsUserFilePolicy()
     {

@@ -17,5 +17,7 @@
   <ItemGroup>
     <Using Include="Xunit" />
     <None Update="test_sketch.cpp" CopyToOutputDirectory="PreserveNewest" />
+    <None Update="test_safety.cpp" CopyToOutputDirectory="PreserveNewest" />
+    <None Update="test_transfer_line.cpp" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 </Project>

@@ -14,3 +14,9 @@ inline uint16_t pgm_read_word(const void* addr) {
     memcpy(&word, addr, sizeof(word));
     return word;
 }
+
+inline uint32_t pgm_read_dword(const void* addr) {
+    uint32_t dword;
+    memcpy(&dword, addr, sizeof(dword));
+    return dword;
+}

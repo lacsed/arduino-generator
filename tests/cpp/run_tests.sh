@@ -32,6 +32,11 @@ check_standard -std=c++11 'C++11 host 8-bit' -DSC_NO_GENERATED_CONFIG -DSC_ARCH_
 check_standard -std=c++11 'C++11 host 32-bit' -DSC_NO_GENERATED_CONFIG -DSC_ARCH_32BIT=1 -DSC_NUM_EVENTS=32 test_sc_core.cpp
 check_standard -std=c++11 'C++11 AVR mock' -D__AVR__ -Imocks/avr test_avr_compile.cpp
 
+# Exercise flash-backed timeout rules and both 16-bit ID types in the runtime tests.
+wide_ids=(-DSC_NO_GENERATED_CONFIG -DSC_NUM_EVENTS=257 -DSC_MAX_STATES=512)
+check_standard -std=c++11 'C++11 AVR runtime, wide IDs' -D__AVR__ -Imocks/avr "${wide_ids[@]}" test_sc_core.cpp
+check 'C++17 ESP8266 runtime, wide IDs' -DESP8266 -Imocks/esp8266 "${wide_ids[@]}" test_sc_core.cpp
+
 for count in 1 7 8 9 16 17 32; do
     check "host 32-bit SC_NUM_EVENTS=$count" -DSC_NO_GENERATED_CONFIG -DSC_ARCH_32BIT=1 -DSC_NUM_EVENTS="$count" test_sc_core.cpp
     check "host 8-bit  SC_NUM_EVENTS=$count" -DSC_NO_GENERATED_CONFIG -DSC_ARCH_32BIT=0 -DSC_NUM_EVENTS="$count" test_sc_core.cpp
