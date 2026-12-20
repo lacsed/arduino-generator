@@ -20,7 +20,10 @@ try
     bool failed = !report.IsValid || (cli.Strict && HasWarningOrViolation(report));
     GenerationResult? result = null;
     if (cli.Generate && !failed)
+    {
         result = INOGenerator.Generate(plants, supervisors, cli.Options);
+        report = result.Report;
+    }
 
     if (cli.Json)
     {
@@ -87,6 +90,14 @@ static void PrintSummary(GenerationReport report)
     Console.WriteLine($"Analysis: {a.ExploredJointStates} joint states{(a.StateBoundReached ? " (limit reached)" : "")}");
     Console.WriteLine($"  Controllability: {a.Controllability}, nonblocking: {a.Nonblocking}, deadlock free: {a.DeadlockFree}");
     Console.WriteLine($"  Uncontrollable cycle free: {a.UncontrollableCycleFree}, modular conflict free: {a.ModularConflictFree}");
+    if (report.SupervisorReductions.Count > 0)
+    {
+        Console.WriteLine("Supervisor reduction:");
+        foreach (var entry in report.SupervisorReductions)
+            Console.WriteLine($"  {entry.SupervisorName} ({(entry.Applied ? "applied" : "kept original")}): " +
+                $"{entry.OriginalStates} -> {entry.ReducedStates} states, " +
+                $"{entry.OriginalTransitions} -> {entry.ReducedTransitions} transitions, {entry.FlashBytesSaved} Flash bytes saved");
+    }
     Console.WriteLine($"Memory ({m.BoardName}, estimated bytes / budget):");
     Console.WriteLine($"  Flash: {m.EstimatedFlashBytes}/{m.FlashBudgetBytes} ({m.FlashBytesSaved} saved), near-PROGMEM: {m.NearProgmemBytes}/{m.NearProgmemBudgetBytes}");
     Console.WriteLine($"  RAM: {m.EstimatedRamBytes}/{m.RamBudgetBytes}, peak stack: {m.EstimatedPeakStackBytes}/{m.StackBudgetBytes}");

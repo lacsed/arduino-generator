@@ -164,8 +164,8 @@ namespace PFC_Final
             return sketch
                 .Replace("static ScEngine* scEngine = nullptr;\n\n", "")
                 .Replace("    scEngine = &scCreateEngine(SC_SKETCH_EVENT_CALLBACK);\n", "")
-                .Replace("scUserSetup(*scEngine);", "scUserSetup(scEngine);")
-                .Replace("scEngine->reset();", "scModelInit();")
+                .Replace("    scEngine->reset();\n", "")
+                .Replace("scUserSetup(*scEngine);", "scUserSetup(scEngine);\n    scModelInit();")
                 .Replace("scPollInputs(*scEngine, nowMs);", "scModelPollInputs(nowMs);")
                 .Replace("scEngine->step(nowMs);", "scEngine.step(nowMs);")
                 .Replace("ScTelemetry::begin(serialTransport);", "ScTelemetry::begin(serialTransport, scEventName);")
@@ -225,6 +225,7 @@ namespace PFC_Final
                 Header.AppendLine("const char* scEventName(ScEventId eventId);");
 
                 source.WriteLine("#include \"ScGeneratedModel.h\"");
+                source.WriteLine("#include \"ScHal.h\"");
                 source.WriteLine("#include \"EdgeDetector.h\"");
                 source.WriteLine("#include \"ScTelemetry.h\"");
                 source.WriteLine("#include \"UserHooks.h\"");
@@ -233,7 +234,11 @@ namespace PFC_Final
                 HooksSource.AppendLine("#include \"UserHooks.h\"");
                 HooksSource.AppendLine("#include \"ScHal.h\"");
                 Hook("void scUserSetup(ScEngine& engine)", "(void)engine; // Configure pins and transports here.");
-                Hook("void scUserOnSafeOutputs()", "// Set actuators to their safe states on a supervisor fault.");
+                Hook("void scUserOnSafeOutputs(ScSafeReason reason)", "(void)reason; // Set all actuators to safe outputs here.");
+                if (options.ControllablePriorityPolicy == PriorityPolicy.DynamicPolicy)
+                    Hook("ScEventId scUserChooseControllable(const ScEventMask& candidates, const ScEngine& engine, uint32_t nowMs)",
+                        "(void)engine; (void)nowMs;\n    size_t index;\n" +
+                        "    return scMaskFindNextSetBit(candidates, 0, index) ? static_cast<ScEventId>(index) : SC_INVALID_EVENT;");
                 Hook("void scPollInputs(ScEngine& engine, uint32_t nowMs)", "(void)engine; (void)nowMs; // Request controllable events here.");
 
                 WriteGroup(model.PlantTables, "plant");
@@ -399,6 +404,13 @@ namespace PFC_Final
                     }
                     source.WriteLine(" };");
                 }
+                if (model.TimeoutRules.Length > 0)
+                {
+                    source.WriteLine("static const ScStateTimeoutRule stateTimeoutRules[] SC_PROGMEM = {");
+                    foreach (var rule in model.TimeoutRules)
+                        source.WriteLine($"    {{ {rule.TimeoutMs}UL, {rule.StateId}, {rule.PlantIndex} }},");
+                    source.WriteLine("};");
+                }
                 source.WriteLine("static const ScEngineConfig engineConfig = {");
                 source.WriteLine($"    ScPriorityPolicy::{options.ControllablePriorityPolicy}, SC_MAX_TRANSITIONS_PER_CYCLE,");
                 source.WriteLine($"    {(priorities.Length == 0 ? "nullptr" : "controllablePriorityOrder")}, {priorities.Length},");
@@ -407,7 +419,9 @@ namespace PFC_Final
                 source.WriteLine("#else");
                 source.WriteLine("    nullptr,");
                 source.WriteLine("#endif");
-                source.WriteLine("    scUserOnSafeOutputs");
+                string choose = options.ControllablePriorityPolicy == PriorityPolicy.DynamicPolicy ? "scUserChooseControllable" : "nullptr";
+                source.WriteLine($"    scUserOnSafeOutputs, {choose}, ScRequestPolicy::{options.ControllableRequestPolicy},");
+                source.WriteLine($"    {(model.TimeoutRules.Length == 0 ? "nullptr" : "stateTimeoutRules")}, {model.TimeoutRules.Length}");
                 source.WriteLine("};");
                 source.WriteLine($"ScEngine scEngine({(plantCount == 0 ? "nullptr" : "plants")}, {plantCount},");
                 source.WriteLine($"    {(supervisorCount == 0 ? "nullptr" : "supervisors")}, {supervisorCount}, controllableMask, uncontrollableMask, engineConfig);");
@@ -416,7 +430,14 @@ namespace PFC_Final
             private void WriteInputs()
             {
                 var inputs = names.Where((_, i) => !events[i].IsControllable).ToArray();
-                string inactive = options.DefaultTriggerMode == TriggerMode.LevelLow ? "true" : "false";
+                string inactive = options.DefaultTriggerMode is TriggerMode.LevelLow or TriggerMode.Falling ? "true" : "false";
+                string bootPolicy = options.DefaultBootPolicy switch
+                {
+                    BootPolicy.IgnoreUntilReleased => "SC_BOOT_IGNORE_UNTIL_RELEASED",
+                    BootPolicy.EmitIfActive => "SC_BOOT_EMIT_IF_ACTIVE",
+                    BootPolicy.FaultIfActive => "SC_BOOT_FAULT_IF_ACTIVE",
+                    _ => throw new ArgumentOutOfRangeException(nameof(options.DefaultBootPolicy))
+                };
                 source.WriteLine();
                 foreach (string name in inputs)
                 {
@@ -425,8 +446,13 @@ namespace PFC_Final
                 }
                 source.WriteLine("void scModelInit() {");
                 foreach (string name in inputs)
-                    source.WriteLine($"    scInputInit(input_{name}, ScTriggerMode::{options.DefaultTriggerMode}, SC_DEFAULT_DEBOUNCE_MS, userRead_{name}());");
-                source.WriteLine("    scEngine.reset();");
+                    source.WriteLine($"    scInputInit(input_{name}, ScTriggerMode::{options.DefaultTriggerMode}, SC_DEFAULT_DEBOUNCE_MS, userRead_{name}(), scHalMillis(), {bootPolicy});");
+                source.WriteLine("    scEngine.reset(true, scHalMillis());");
+                if (options.DefaultBootPolicy == BootPolicy.FaultIfActive && inputs.Length > 0)
+                {
+                    string fault = string.Join(" ||\n        ", inputs.Select(name => $"scInputHasBootFault(input_{name})"));
+                    source.WriteLine($"    if ({fault}) scEngine.disarm(SC_SAFE_BOOT_UNSAFE);");
+                }
                 source.WriteLine("}");
                 source.WriteLine("void scModelPollInputs(uint32_t nowMs) {");
                 foreach (string name in inputs)

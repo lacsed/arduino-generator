@@ -15,6 +15,7 @@ namespace PFC_Final
         public readonly MachineTables[] PlantTables;
         public readonly MachineTables[] SupervisorTables;
         public readonly int[] Priorities;
+        public readonly (uint TimeoutMs, int StateId, int PlantIndex)[] TimeoutRules;
         public readonly int MaskWidth;
         public readonly int MaxStates;
         public readonly int MaxTransitions;
@@ -35,8 +36,10 @@ namespace PFC_Final
             if (options.Esp32TaskCore > 1) throw new ArgumentOutOfRangeException(nameof(options.Esp32TaskCore));
             if (options.MaxAnalysisStates < 0) throw new ArgumentOutOfRangeException(nameof(options.MaxAnalysisStates));
             if (!Enum.IsDefined(options.Target) || !Enum.IsDefined(options.TableCompression) ||
-                !Enum.IsDefined(options.DefaultTriggerMode) || !Enum.IsDefined(options.ControllablePriorityPolicy))
-                throw new ArgumentException("Invalid board, compression, trigger mode or priority policy.", nameof(options));
+                !Enum.IsDefined(options.DefaultTriggerMode) || !Enum.IsDefined(options.ControllablePriorityPolicy) ||
+                !Enum.IsDefined(options.DefaultBootPolicy) || !Enum.IsDefined(options.ControllableRequestPolicy) ||
+                !Enum.IsDefined(options.SupervisorReduction))
+                throw new ArgumentException("Invalid board, compression, reduction, trigger mode or policy.", nameof(options));
 
             Options = options;
             LegacyDense = legacyDense;
@@ -53,9 +56,8 @@ namespace PFC_Final
             MaskWidth = Math.Max(1, (Events.Length + 7) / 8);
             Priorities = ResolvePriorities(labels);
             BuildTables(machines);
-            MaxTransitions = machines.Select(m => m.Events.Count).DefaultIfEmpty().Max();
             PlantTables = machines[..plants.Count];
-            SupervisorTables = machines[plants.Count..];
+            TimeoutRules = ResolveTimeoutRules(options.StateTimeoutRules);
 
             int inputs = Events.Count(e => !e.IsControllable);
             Report = new GenerationReport
@@ -64,7 +66,26 @@ namespace PFC_Final
                 EventCount = Events.Length, ControllableEventCount = Events.Length - inputs,
                 UncontrollableEventCount = inputs, Memory = MemoryEstimator.Budget(options.Target)
             };
+            long[] originalBytes = Array.Empty<long>();
+            if (options.SupervisorReduction != SupervisorReductionMode.None)
+            {
+                int originalWidth = StateWidth;
+                originalBytes = SupervisorReducer.Reduce(this, machines, eventIds);
+                MaxStates = machines.Select(m => m.StateCount).DefaultIfEmpty(1).Max();
+                if (originalWidth != StateWidth && !LegacyDense && options.TableCompression == TableCompressionMode.Auto)
+                    foreach (var machine in machines)
+                        machine.SelectCompression(options.TableCompression, MaskWidth, StateWidth);
+            }
+            SupervisorTables = machines[plants.Count..];
+            MaxTransitions = machines.Select(m => m.Events.Count).DefaultIfEmpty().Max();
             MemoryEstimator.Estimate(this, machines);
+            // The final supervisor may also have narrowed the shared state IDs and CSR offsets.
+            for (int i = 0; i < originalBytes.Length; i++)
+            {
+                var entry = Report.SupervisorReductions[i];
+                if (entry.Applied)
+                    entry.FlashBytesSaved = originalBytes[i] - Report.Memory.Automata[plants.Count + i].TotalFlashBytes;
+            }
             capacityError = MemoryEstimator.CheckCapacity(this);
             ModelAnalyzer.Analyze(Report, machines, Events, options.MaxAnalysisStates);
             Report.IsValid = !Report.Diagnostics.Any(d => d.Severity == DiagnosticSeverity.Error);
@@ -101,7 +122,7 @@ namespace PFC_Final
 
         private int[] ResolvePriorities(Dictionary<string, int> labels)
         {
-            if (Options.ControllablePriorityPolicy == PriorityPolicy.RoundRobin) return Array.Empty<int>();
+            if (Options.ControllablePriorityPolicy != PriorityPolicy.DeterministicPriority) return Array.Empty<int>();
             var priorities = new List<int>();
             foreach (string label in (Options.ControllablePriorityOrder ?? new List<string>()).Distinct(StringComparer.Ordinal))
             {
@@ -110,6 +131,38 @@ namespace PFC_Final
                 priorities.Add(id);
             }
             return priorities.ToArray();
+        }
+
+        private (uint, int, int)[] ResolveTimeoutRules(List<StateTimeoutRule> rules)
+        {
+            if (rules == null || rules.Count == 0) return Array.Empty<(uint, int, int)>();
+            if (rules.Count > ushort.MaxValue) throw new ArgumentException("Too many state timeout rules (maximum 65535).");
+
+            static int Resolve(IEnumerable<string> names, string name, string kind)
+            {
+                int match = -1, index = 0;
+                foreach (string label in names)
+                {
+                    if (name != null && label == name)
+                    {
+                        if (match >= 0) throw new ArgumentException($"Ambiguous timeout {kind} '{name}'.");
+                        match = index;
+                    }
+                    index++;
+                }
+                return match >= 0 ? match : throw new ArgumentException($"Unknown timeout {kind} '{name}'.");
+            }
+
+            return rules.Select(rule =>
+            {
+                if (rule == null) throw new ArgumentException("Missing state timeout rule.");
+                int plant = rule.PlantName == null ? rule.PlantIndex
+                    : Resolve(PlantTables.Select(p => p.Machine.Name), rule.PlantName, "plant");
+                if (plant < 0 || plant >= PlantTables.Length || plant > byte.MaxValue)
+                    throw new ArgumentException($"Invalid timeout plant index {plant}.");
+                int state = Resolve(PlantTables[plant].States.Select(s => s.ToString()), rule.StateName, "state");
+                return (rule.TimeoutMs, state, plant);
+            }).ToArray();
         }
 
         private void BuildTables(MachineTables[] machines)

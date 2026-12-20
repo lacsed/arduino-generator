@@ -55,6 +55,18 @@ namespace PFC_Final
         public bool StateBoundReached { get; set; }
     }
 
+    public sealed class SupervisorReductionEntry
+    {
+        public string SupervisorName { get; set; }
+        public int OriginalStates { get; set; }
+        public int ReducedStates { get; set; }
+        public int OriginalTransitions { get; set; }
+        public int ReducedTransitions { get; set; }
+        public long FlashBytesSaved { get; set; }
+        public bool Applied { get; set; }
+        public string Note { get; set; }
+    }
+
     public sealed class GenerationReport
     {
         public bool IsValid { get; set; }
@@ -65,6 +77,7 @@ namespace PFC_Final
         public int SupervisorCount { get; set; }
         public TcsAnalysisSummary Analysis { get; set; } = new();
         public MemoryBudgetReport Memory { get; set; } = new();
+        public List<SupervisorReductionEntry> SupervisorReductions { get; set; } = new();
         public List<GenerationDiagnostic> Diagnostics { get; set; } = new();
     }
 

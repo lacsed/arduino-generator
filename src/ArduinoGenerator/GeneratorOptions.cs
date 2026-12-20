@@ -19,7 +19,18 @@ namespace PFC_Final
     }
     public enum TableCompressionMode { Auto = 0, None = 1, DeduplicatedMasks = 2, CsrDerived = 3 }
     public enum TriggerMode { Rising, Falling, LevelHigh, LevelLow }
-    public enum PriorityPolicy { RoundRobin, DeterministicPriority }
+    public enum PriorityPolicy { RoundRobin = 0, DeterministicPriority = 1, DynamicPolicy = 2 }
+    public enum SupervisorReductionMode { None = 0, UltraDesReduce = 1, Auto = 2 }
+    public enum BootPolicy { IgnoreUntilReleased = 0, EmitIfActive = 1, FaultIfActive = 2 }
+    public enum ControllableRequestPolicy { Latched = 0, SingleCycle = 1 }
+
+    public sealed class StateTimeoutRule
+    {
+        public int PlantIndex { get; set; }
+        public string PlantName { get; set; }
+        public string StateName { get; set; }
+        public uint TimeoutMs { get; set; }
+    }
 
     public class GeneratorOptions
     {
@@ -47,13 +58,17 @@ namespace PFC_Final
         }
         /// <summary>Maximum reachable joint states to analyze. Zero skips behavioral checks.</summary>
         public int MaxAnalysisStates { get; set; } = 50_000;
+        public SupervisorReductionMode SupervisorReduction { get; set; } = SupervisorReductionMode.None;
         public bool EmitLabelComments { get; set; } = true;
         public bool EnableParallelLowering { get; set; } = true;
         public TriggerMode DefaultTriggerMode { get; set; } = TriggerMode.Rising;
+        public BootPolicy DefaultBootPolicy { get; set; } = BootPolicy.IgnoreUntilReleased;
+        public List<StateTimeoutRule> StateTimeoutRules { get; set; } = new List<StateTimeoutRule>();
         public ushort DefaultDebounceMs { get; set; } = 20;
         public byte MaxTransitionsPerCycle { get; set; } = 1;
         public ushort EventQueueCapacity { get; set; } = 16;
         public PriorityPolicy ControllablePriorityPolicy { get; set; } = PriorityPolicy.RoundRobin;
+        public ControllableRequestPolicy ControllableRequestPolicy { get; set; } = ControllableRequestPolicy.Latched;
         public List<string> ControllablePriorityOrder { get; set; } = new List<string>();
         /// <summary>Keep legacy supervisor-local events. Set false to reject events no plant can execute.</summary>
         public bool AllowSupervisorOnlyEvents { get; set; } = true;

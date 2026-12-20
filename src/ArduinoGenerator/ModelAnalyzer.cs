@@ -109,13 +109,8 @@ namespace PFC_Final
             current.CopyTo(next, 0);
             foreach (int i in participants[ev])
             {
-                var table = machines[i];
-                int state = current[i];
-                int start = table.Offsets[state];
-                int index = table.Events.BinarySearch(start, table.Offsets[state + 1] - start, ev, null);
-                if (index >= 0)
-                    next[i] = table.Targets[index];
-                else if (i < report.PlantCount || events[ev].IsControllable)
+                if (machines[i].TryAdvance(current[i], ev, out next[i])) continue;
+                if (i < report.PlantCount || events[ev].IsControllable)
                     return false;
                 else if (veto == -1)
                 {

@@ -61,7 +61,7 @@ Na raiz do repositório, compile a solução e execute a DLL:
 dotnet build ArduinoGenerator.sln --configuration Release
 cli=src/ArduinoGenerator.Cli/bin/Release/net8.0/ArduinoGenerator.Cli.dll
 dotnet "$cli" --help
-dotnet "$cli" analyze --plant planta.json --supervisor supervisor.json --report json
+dotnet "$cli" analyze --plant planta.json --supervisor supervisor.json --reduce auto --report json
 dotnet "$cli" generate --plant planta.json --supervisor supervisor.json --dry-run --target uno --compression csr
 dotnet "$cli" generate --plant planta.json --supervisor supervisor.json --out MinhaFabrica --target esp32 --compression auto
 ```
@@ -70,6 +70,7 @@ dotnet "$cli" generate --plant planta.json --supervisor supervisor.json --out Mi
 
 - `--target`: `auto` (padrão), `uno`, `mega`, `avr`, `esp8266`, `esp32`, `esp32s2`, `esp32s3`, `esp32c3`, `esp32c6`, `esp32h2` ou `generic`. Use `uno` ou `mega` para estimar a memória da placa específica; `avr` usa o orçamento do Uno.
 - `--compression`: `auto` (padrão), `none`, `dedup` ou `csr`. `--no-parallel` desativa a construção paralela das tabelas.
+- `--reduce <none|ultrades|auto>`: desativa a redução (padrão `none`) ou tenta reduzir cada supervisor. O relatório em texto mostra os estados, as transições e a economia estimada de Flash; no JSON, consulte `SupervisorReductions`.
 - `--max-analysis-states <n>`: limita a exploração a 50.000 estados conjuntos por padrão. Use `0` para avaliar a estrutura e a memória sem verificar o comportamento.
 - Somente em `generate`: `--out <pasta>` (padrão `GeneratedSketch`), `--sketch-name <nome>` (padrão: nome da pasta), `--no-label-comments` e `--overwrite-user-files`. Esta última opção substitui os hooks do usuário e o `platformio.ini`.
 
@@ -86,6 +87,7 @@ Como alternativa a `--plant` e `--supervisor`, salve um `manifest.json`:
   "target": "esp32",
   "out": "MinhaFabrica",
   "compression": "auto",
+  "reduce": "auto",
   "sketchName": "MinhaFabrica"
 }
 ```
@@ -157,6 +159,14 @@ if (report.IsValid)
 
 `Memory` compara as estimativas de Flash, near-PROGMEM, RAM e pico da pilha com os orçamentos do alvo. `Automata` detalha as tabelas de cada autômato; `FlashBytesSaved` compara o total com a representação densa. Confirme o uso real de memória na compilação do firmware. `Generate` também retorna o relatório em `result.Report`. Chamado diretamente, pode gravar mesmo com violações comportamentais ou estimativas acima do orçamento; erros estruturais e limites rígidos de capacidade geram exceções.
 
+### Redução de supervisores
+
+Defina `options.SupervisorReduction = SupervisorReductionMode.Auto` antes de chamar `Analyze` ou `Generate`. O padrão `None` mantém os supervisores originais. Tanto `UltraDesReduce` (`--reduce ultrades`) quanto `Auto` (`--reduce auto`) tentam `ReduceSupervisor` do UltraDES com as plantas que compartilham eventos com o supervisor. O gerador também avalia `Minimal`, inclusive se a composição for grande demais ou o redutor falhar.
+
+Para aceitar uma versão menor em estados ou em Flash, o gerador percorre em largura os estados conjuntos das plantas, do supervisor original e do candidato. Em cada estado alcançável, os dois devem permitir os mesmos eventos controláveis possíveis na planta e acompanhar os eventos não controláveis. Se a busca não terminar dentro de `MaxAnalysisStates`, inclusive quando o limite for `0`, a redução não é aplicada.
+
+Cada entrada de `report.SupervisorReductions` indica se houve substituição (`Applied`), os tamanhos antes e depois e a economia estimada das tabelas (`FlashBytesSaved`). `RED001` indica redução verificada; `RED002` explica por que o original foi mantido. A verificação compara as decisões de controle, não os IDs dos estados: revise os hooks que consultam `supervisorState()` após uma redução.
+
 ### Compressão em Flash e geração de tabelas
 
 As transições sempre usam CSR. `TableCompression` define como representar os eventos habilitados em cada estado:
@@ -181,15 +191,19 @@ O gerador fixa a ordem dos eventos e dos autômatos antes de construir as tabela
 | `TemplateDirectory` / `TemplatesDirectory` | `null` | Dois nomes para a mesma opção. Se informada, a pasta substitui os templates incorporados e deve conter todos os arquivos necessários. |
 | `Target` | `Auto` | Detecta a plataforma na compilação do firmware ou define o alvo conforme a tabela de plataformas. |
 | `TableCompression` | `Auto` | Seleciona a representação das máscaras por estado em `Analyze` e `Generate`. |
+| `SupervisorReduction` | `None` | `UltraDesReduce` e `Auto` tentam uma redução com verificação de equivalência de controle. |
 | `MaxAnalysisStates` | `50000` | Limite de estados conjuntos; `0` desativa a análise comportamental. |
 | `EnableParallelLowering` | `true` | Constrói as tabelas dos autômatos em paralelo. |
 | `EmitLabelComments` | `true` | Inclui comentários com rótulos de estados e nomes de autômatos. |
 | `AllowSupervisorOnlyEvents` | `true` | Aceita eventos exclusivos de supervisores; `false` rejeita esses eventos na validação. |
 | `DefaultTriggerMode` | `Rising` | `Rising` e `Falling` detectam bordas de subida e descida. `LevelHigh` e `LevelLow` repetem o evento a cada leitura no nível ativo. |
 | `DefaultDebounceMs` | `20` | Tempo de estabilização da entrada, em milissegundos. |
+| `DefaultBootPolicy` | `IgnoreUntilReleased` | Define como tratar entradas já ativas na partida. |
+| `StateTimeoutRules` | Lista vazia | Limites de permanência nos estados das plantas, em milissegundos. |
 | `MaxTransitionsPerCycle` | `1` | Limite de transições por ciclo do motor. Com `0`, o limite é 255. |
 | `EventQueueCapacity` | `16` | Capacidade da fila FIFO de eventos não controláveis. Mínimo: 1. |
-| `ControllablePriorityPolicy` | `RoundRobin` | Alterna a prioridade após cada seleção. `DeterministicPriority` usa uma ordem fixa. |
+| `ControllablePriorityPolicy` | `RoundRobin` | Alterna a prioridade após cada seleção. `DeterministicPriority` usa uma ordem fixa; `DynamicPolicy` consulta um hook. |
+| `ControllableRequestPolicy` | `Latched` | Mantém solicitações pendentes; `SingleCycle` as descarta no fim do ciclo. |
 | `ControllablePriorityOrder` | Lista vazia | Nomes originais dos eventos controláveis, em ordem de preferência, com distinção entre maiúsculas e minúsculas. Os demais seguem por ID crescente. |
 | `OverwriteUserFiles` | `false` | Se ativada, substitui os hooks e, se a geração do INI estiver habilitada, o `platformio.ini`. |
 | `GeneratePlatformIoIni` | `true` | Gera `platformio.ini`. Desativar a opção não remove um arquivo existente. |
@@ -208,7 +222,40 @@ O gerador fixa a ordem dos eventos e dos autômatos antes de construir as tabela
 
 - Configure pinos em `scUserSetup`. Depois, `scModelInit()` lê os níveis iniciais e reinicia o motor. Os hooks padrão não acionam o hardware.
 - Retorne o nível bruto em `userRead_B1()`, por exemplo `return scHalReadDigital(2);`. Cada evento não controlável tem um canal com debounce. `Rising` e `Falling` detectam bordas; `LevelHigh` e `LevelLow` repetem o evento a cada leitura ativa.
-- Em `scPollInputs`, solicite eventos controláveis com `engine.requestControllable(EVENT_A1);`. A solicitação permanece até a execução ou o cancelamento. Use `userOnEnter_plant_0` e `userOnExit_plant_0` para ações de estado; o motor chama `userOnLoop_*` das plantas a cada ciclo.
+- Em `scPollInputs`, solicite eventos controláveis com `engine.requestControllable(EVENT_A1);`. Por padrão, a solicitação permanece até a execução ou o cancelamento. Use `userOnEnter_plant_0` e `userOnExit_plant_0` para ações de estado; o motor chama `userOnLoop_*` das plantas a cada ciclo.
+
+### Escolha dinâmica de eventos (`DynamicPolicy`)
+
+Com `ControllablePriorityPolicy = PriorityPolicy.DynamicPolicy`, o gerador conecta a função de escolha (`chooseFn`) ao hook abaixo em `UserHooks.cpp`. A máscara contém apenas eventos controláveis solicitados e habilitados. A implementação padrão escolhe o menor ID disponível:
+
+```cpp
+ScEventId scUserChooseControllable(const ScEventMask& candidates, const ScEngine& engine, uint32_t nowMs) {
+    (void)engine; (void)nowMs;
+    size_t index;
+    return scMaskFindNextSetBit(candidates, 0, index) ? static_cast<ScEventId>(index) : SC_INVALID_EVENT;
+}
+```
+
+Na sua implementação de `choose()`, consulte `engine.plantState(i)`, `engine.supervisorState(i)` ou `nowMs` para decidir. Retorne `SC_INVALID_EVENT` para não emitir um comando nessa decisão. Outro ID fora da máscara incrementa `invalidPolicyPickCount()` e o motor escolhe o menor ID candidato.
+
+### Segurança em robótica móvel
+
+Por exemplo, para exigir um comando novo a cada ciclo e detectar falta de progresso no estado `EmMovimento` da planta `Base`:
+
+```csharp
+options.DefaultBootPolicy = BootPolicy.FaultIfActive;
+options.ControllableRequestPolicy = ControllableRequestPolicy.SingleCycle;
+options.StateTimeoutRules.Add(new StateTimeoutRule
+{
+    PlantName = "Base", StateName = "EmMovimento", TimeoutMs = 1500
+});
+```
+
+- **Partida:** `scModelInit()` lê as entradas depois de `scUserSetup`. O nível ativo é alto em `Rising` e `LevelHigh`, baixo em `Falling` e `LevelLow`. `BootPolicy.IgnoreUntilReleased` aguarda a liberação; `EmitIfActive` deixa o evento pendente; `FaultIfActive` desarma o motor com `SC_SAFE_BOOT_UNSAFE` se alguma entrada estiver ativa.
+- **Comandos:** com `SingleCycle`, renove a solicitação em `scPollInputs` enquanto o comando continuar válido. O motor descarta as solicitações restantes ao fim de `step()`, mesmo se só processar entradas. Com `Latched`, use `clearControllableRequest(id)` ou `clearAllControllableRequests()` para cancelar.
+- **Tempo no estado:** use `PlantIndex` (a partir de zero) ou `PlantName` (tem precedência) e o `StateName` exato. Nomes desconhecidos ou ambíguos e índices inválidos geram erro em `Analyze` e `ArgumentException` em `Generate`. A entrada no estado, inclusive por autolaço, reinicia o prazo. Ao atingir `TimeoutMs`, o motor sinaliza `SC_SAFE_STATE_TIMEOUT`. Sem regras, não há tabela de temporização em Flash.
+- **Saídas seguras:** implemente `void scUserOnSafeOutputs(ScSafeReason reason)` para desabilitar os acionamentos físicos. Ao atualizar um projeto, adapte também a declaração antiga sem argumento. `scEngine.disarm()` cancela solicitações e chama o hook com `SC_SAFE_MANUAL_DISARM`; `triggerEmergencyStop()` faz o mesmo com `SC_SAFE_EMERGENCY_STOP`. O hook padrão não aciona pinos nem substitui um circuito físico de parada de emergência.
+- **Retomada:** consulte `isArmed()`, `isSupervisorFaulted()` e `lastSafeReason()`. O desarme impede comandos, mas o motor continua processando entradas e chamando os hooks das plantas. Falhas de tempo e de sincronismo (`SC_SAFE_SUPERVISOR_DESYNC`) também bloqueiam comandos. Corrija a causa, descarte comandos antigos e use `clearFault()` para limpar a falha. Se o motor estiver desarmado, chame `arm()` somente após confirmar condições seguras.
 
 ## Motor de controle supervisório
 
@@ -228,7 +275,7 @@ Na composição paralela, só entram eventos presentes em pelo menos uma planta.
 
 | Macros | O que indicam |
 | --- | --- |
-| `SC_ARCH_32BIT`, `SC_HAS_PROGMEM` | Largura das operações de máscara e necessidade de acesso especial à Flash. No AVR e no ESP8266, `SC_PROGMEM`, `SC_READ_BYTE` e `SC_READ_WORD` usam a API de memória de programa. Nos demais alvos, a leitura é direta. |
+| `SC_ARCH_32BIT`, `SC_HAS_PROGMEM` | Largura das operações de máscara e necessidade de acesso especial à Flash. No AVR e no ESP8266, `SC_PROGMEM`, `SC_READ_BYTE`, `SC_READ_WORD` e `SC_READ_DWORD` usam a API de memória de programa. Nos demais alvos, a leitura é direta. |
 | `SC_HAS_FREERTOS`, `SC_CPU_CORES`, `SC_IS_RISCV` | Disponibilidade do FreeRTOS, número de núcleos e arquitetura RISC-V. S2, C3, C6 e H2 usam um núcleo; C3, C6 e H2 usam RISC-V. |
 | `SC_HAS_WIFI`, `SC_HAS_BLE`, `SC_HAS_ESPNOW` | Recursos de rádio disponíveis conforme o alvo e a configuração do SDK. O H2 não tem Wi-Fi nem ESP-NOW. S2 e ESP8266 não têm BLE. O compilador rejeita MQTT sem Wi-Fi, BLE sem Bluetooth LE e ESP-NOW sem suporte ao protocolo. |
 | `SC_HAS_USB_CDC`, `SC_HAS_PSRAM` | USB CDC habilitado na inicialização e indicação de PSRAM pela placa ou pelo SDK. Por padrão, `SC_AVOID_SLEEP_WITH_USB_CDC` evita o sono leve com USB CDC ativo. |

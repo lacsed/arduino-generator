@@ -16,6 +16,7 @@ internal sealed class CliArguments
           --target <board>          auto (default), uno, mega, avr, esp8266, esp32, esp32s2,
                                     esp32s3, esp32c3, esp32c6, esp32h2, generic
           --compression <mode>      auto (default), none, dedup, csr
+          --reduce <mode>           Supervisor reduction: none (default), ultrades, auto
           --report <format>         text (default) or json
           --strict                  Fail on warnings or violations as well as errors
           --max-analysis-states <n> Joint state limit (default 50000; 0 skips behavioral checks)
@@ -45,7 +46,7 @@ internal sealed class CliArguments
         bool generate = args[0] == "generate";
         var cli = new CliArguments { Generate = generate };
         var options = cli.Options;
-        string? manifest = null, target = null, compression = null, output = null, sketch = null;
+        string? manifest = null, target = null, compression = null, reduce = null, output = null, sketch = null;
         for (int i = 1; i < args.Length; i++)
         {
             string flag = args[i];
@@ -66,6 +67,7 @@ internal sealed class CliArguments
                     break;
                 case "--target": target = Value(); break;
                 case "--compression": compression = Value(); break;
+                case "--reduce": reduce = Value(); break;
                 case "--report":
                     cli.Json = Value() switch
                     {
@@ -110,6 +112,7 @@ internal sealed class CliArguments
             cli.Supervisors.AddRange(model.Supervisors.Select(Resolve));
             target ??= model.Target;
             compression ??= model.Compression;
+            reduce ??= model.Reduce;
             sketch ??= model.SketchName;
             if (model.Out != null) output ??= Resolve(model.Out);
         }
@@ -141,9 +144,16 @@ internal sealed class CliArguments
             "csr" => TableCompressionMode.CsrDerived,
             _ => throw new ArgumentException($"Unknown compression: {compression}. Expected auto, none, dedup or csr.")
         };
+        options.SupervisorReduction = reduce?.ToLowerInvariant() switch
+        {
+            null or "none" => SupervisorReductionMode.None,
+            "ultrades" => SupervisorReductionMode.UltraDesReduce,
+            "auto" => SupervisorReductionMode.Auto,
+            _ => throw new ArgumentException($"Unknown reduction: {reduce}. Expected none, ultrades or auto.")
+        };
         return cli;
     }
 
     private sealed record Manifest(string[] Plants, string[] Supervisors, string? Target,
-        string? Out, string? Compression, string? SketchName);
+        string? Out, string? Compression, string? Reduce, string? SketchName);
 }

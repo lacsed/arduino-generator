@@ -22,6 +22,20 @@ namespace PFC_Final
             return budget;
         }
 
+        public static (long Dense, long Selected, long Csr, long Total) TableBytes(
+            MachineTables table, LoweredModel model, int offsetWidth)
+        {
+            long dense = (long)table.StateCount * model.MaskWidth;
+            long selected = table.Compression switch
+            {
+                TableCompressionMode.CsrDerived => 0,
+                TableCompressionMode.DeduplicatedMasks => (long)table.UniqueRows.Count * model.MaskWidth + table.StateCount * model.StateWidth,
+                _ => dense
+            };
+            long csr = (table.StateCount + 1L) * offsetWidth + Math.Max(1, table.Events.Count) * (model.EventWidth + model.StateWidth);
+            return (dense, selected, csr, model.MaskWidth + selected + csr);
+        }
+
         // Count actual SC_PROGMEM payloads, including shared ID widths and empty CSR sentinels.
         // Other initialized data and working storage are ABI estimates, not linker measurements.
         public static void Estimate(LoweredModel model, MachineTables[] machines)
@@ -34,19 +48,11 @@ namespace PFC_Final
             bool avr = memory.Target is TargetBoard.ArduinoAvr or TargetBoard.ArduinoUno or TargetBoard.ArduinoMega2560;
             int eventWidth = model.EventWidth;
             int offsetWidth = model.MaxTransitions <= byte.MaxValue ? 1 : 2;
-            memory.NearProgmemBytes = 2L * maskWidth;
+            memory.NearProgmemBytes = 2L * maskWidth + model.TimeoutRules.Length * (avr ? 5L + stateWidth : 8L);
             for (int i = 0; i < machines.Length; i++)
             {
                 var table = machines[i];
-                long dense = (long)table.StateCount * maskWidth;
-                long selected = table.Compression switch
-                {
-                    TableCompressionMode.CsrDerived => 0,
-                    TableCompressionMode.DeduplicatedMasks => (long)table.UniqueRows.Count * maskWidth + table.StateCount * stateWidth,
-                    _ => dense
-                };
-                long csr = (table.StateCount + 1L) * offsetWidth + Math.Max(1, table.Events.Count) * (eventWidth + stateWidth);
-                long total = maskWidth + selected + csr; // alphabet, enabled masks/index, CSR
+                var (dense, selected, csr, total) = TableBytes(table, model, offsetWidth);
                 memory.Automata.Add(new AutomatonMemoryReport
                 {
                     Id = table.Id, Name = table.Machine.Name, IsSupervisor = i >= report.PlantCount,
@@ -61,7 +67,7 @@ namespace PFC_Final
             int pointer = avr ? 2 : 4;
             long Align(long bytes) => avr ? bytes : (bytes + 3) & ~3L;
             long mask = Align(maskWidth);
-            long config = 3 * pointer + 4;
+            long config = Align(5 * pointer + 7);
             long descriptors = machines.Length * Align(10 * pointer + 2 * stateWidth);
             long labelBytes = model.Events.Sum(e => 1L + Encoding.UTF8.GetByteCount(e.ToString()));
             long constants = descriptors + config + model.Priorities.Length * eventWidth + labelBytes;
@@ -71,9 +77,9 @@ namespace PFC_Final
             long ring = (options.EventQueueCapacity + 1L) * eventWidth;
             long queue = Align(4 + 2 * (options.EventQueueCapacity < 256 ? 1 : 2) + ring);
             // Two pointers, two size_t counts, config, queue, six masks, counters, cursor and flags.
-            long engine = Align(4 * pointer + config + queue + 6 * mask + 8 + eventWidth + 5);
-            long automata = machines.Length * Align(pointer + 2 * stateWidth);
-            long inputs = report.UncontrollableEventCount * Align(11);
+            long engine = Align(4 * pointer + config + queue + 6 * mask + 12 + eventWidth + 7);
+            long automata = machines.Length * Align(pointer + 4 + 2 * stateWidth + 1);
+            long inputs = report.UncontrollableEventCount * Align(14);
             memory.EstimatedRamBytes = engine + automata + inputs + 2 * mask + (avr ? constants : 0);
             // selectControllable's candidate mask and intersectEnabled's two scratch masks,
             // plus an allowance for scalar locals, saved registers and nested calls.

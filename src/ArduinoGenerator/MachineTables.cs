@@ -83,8 +83,18 @@ namespace PFC_Final
             SelectCompression(mode, maskWidth, stateWidth);
         }
 
-        private void SelectCompression(TableCompressionMode mode, int maskWidth, int stateWidth)
+        public bool TryAdvance(int state, int ev, out int target)
         {
+            int start = Offsets[state];
+            int index = Events.BinarySearch(start, Offsets[state + 1] - start, ev, null);
+            target = index >= 0 ? Targets[index] : state;
+            return index >= 0;
+        }
+
+        public void SelectCompression(TableCompressionMode mode, int maskWidth, int stateWidth)
+        {
+            UniqueRows = null;
+            RowIndex = null;
             long denseBytes = (long)StateCount * maskWidth;
             if (mode == TableCompressionMode.Auto && (Events.Count <= 8 * StateCount || denseBytes > 32))
                 mode = TableCompressionMode.CsrDerived;
