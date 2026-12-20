@@ -17,7 +17,14 @@ public class SketchExecutionTests : GeneratorTest
     [InlineData(TargetBoard.Esp32C6, "esp32")]
     [InlineData(TargetBoard.Esp32H2, "esp32")]
     [InlineData(TargetBoard.ArduinoGeneric, "arduino")]
-    public async Task GeneratedSketchRunsWithBoardMocks(TargetBoard target, string board)
+    public Task GeneratedSketchRunsWithBoardMocks(TargetBoard target, string board) =>
+        CompileAndRunSketch(target, board, "-std=c++17");
+
+    [Fact]
+    public Task GeneratedAvrSketchRunsWithCpp11() =>
+        CompileAndRunSketch(TargetBoard.ArduinoAvr, "avr", "-std=c++11");
+
+    private async Task CompileAndRunSketch(TargetBoard target, string board, string standard)
     {
         Options.Target = target;
         if (board == "esp32")
@@ -41,7 +48,7 @@ public class SketchExecutionTests : GeneratorTest
 
         var mocks = FindMocks();
         var localMocks = Path.Combine(Directory.GetParent(mocks)!.Parent!.FullName, "ArduinoGenerator.Tests", "mocks");
-        var flags = new List<string> { "-std=c++17", "-Wall", "-Wextra", "-Werror", "-I." };
+        var flags = new List<string> { standard, "-Wall", "-Wextra", "-Werror", "-I." };
         if (board == "arduino")
         {
             flags.Add($"-I{localMocks}");

@@ -52,7 +52,9 @@ public abstract class GeneratorTest : IDisposable
             new Transition(ready, shared, waiting)
         }, waiting, "PlantB");
 
-        // These supervisor-only events collide after identifier sanitization.
+        // Intentionally supervisor-only: they collide after sanitization but must
+        // keep separate IDs and never appear in the plant-enabled set. Strict
+        // AllowSupervisorOnlyEvents=false is expected to reject this fixture.
         var localA = new Event("01_start", Controllability.Controllable);
         var localB = new Event("01-start", Controllability.Controllable);
         var open = new State("liberado", Marking.Marked);

@@ -5,19 +5,21 @@
 #include <utility>
 #include <vector>
 
-static_assert(SC_SIZE_VECTOR(0) == 1 && SC_SIZE_VECTOR(1) == 1);
-static_assert(SC_SIZE_VECTOR(7) == 1 && SC_SIZE_VECTOR(8) == 1);
-static_assert(SC_SIZE_VECTOR(9) == 2 && SC_SIZE_VECTOR(16) == 2);
-static_assert(SC_SIZE_VECTOR(17) == 3 && SC_SIZE_VECTOR(32) == 4);
-static_assert(SC_EVENT_BYTES == (SC_NUM_EVENTS + 7U) / 8U);
+static_assert(SC_SIZE_VECTOR(0) == 1 && SC_SIZE_VECTOR(1) == 1, "minimum mask size");
+static_assert(SC_SIZE_VECTOR(7) == 1 && SC_SIZE_VECTOR(8) == 1, "single byte");
+static_assert(SC_SIZE_VECTOR(9) == 2 && SC_SIZE_VECTOR(16) == 2, "two bytes");
+static_assert(SC_SIZE_VECTOR(17) == 3 && SC_SIZE_VECTOR(32) == 4, "multi-byte masks");
+static_assert(SC_EVENT_BYTES == (SC_NUM_EVENTS + 7U) / 8U, "packed mask size");
 #if SC_ARCH_32BIT
-static_assert(sizeof(ScEventMask) == SC_EVENT_WORDS * sizeof(uint32_t));
+static_assert(sizeof(ScEventMask) == SC_EVENT_WORDS * sizeof(uint32_t), "word layout");
 #else
-static_assert(sizeof(ScEventMask) == SC_EVENT_BYTES);
+static_assert(sizeof(ScEventMask) == SC_EVENT_BYTES, "byte layout");
 #endif
-static_assert(std::is_same_v<Event, ScEventMask>);
-static_assert(std::is_same_v<ScEventId, std::conditional_t<(SC_NUM_EVENTS <= 255), uint8_t, uint16_t>>);
-static_assert(std::is_same_v<ScStateId, std::conditional_t<(SC_MAX_STATES <= 255), uint8_t, uint16_t>>);
+using ExpectedEventId = std::conditional<(SC_NUM_EVENTS <= 255), uint8_t, uint16_t>::type;
+using ExpectedStateId = std::conditional<(SC_MAX_STATES <= 255), uint8_t, uint16_t>::type;
+static_assert(std::is_same<Event, ScEventMask>::value, "legacy alias");
+static_assert(std::is_same<ScEventId, ExpectedEventId>::value, "event ID width");
+static_assert(std::is_same<ScStateId, ExpectedStateId>::value, "state ID width");
 
 namespace {
 
@@ -163,16 +165,16 @@ ScAutomatonDesc singleState(const ScEventMask& alphabet, const ScEventMask& enab
 constexpr ScEngineConfig onePerStep{ScPriorityPolicy::RoundRobin, 1, nullptr, 0, nullptr};
 
 void testPlantComposition() {
-    const ScEventMask a{{0b0011}}, b{{0b0110}};
+    const ScEventMask a{{0x03}}, b{{0x06}};
     const auto descA = singleState(a, a);
     uint8_t enabledB[2 * SC_EVENT_BYTES]{};
-    enabledB[0] = 0b0100;
-    enabledB[SC_EVENT_BYTES] = 0b0010;
+    enabledB[0] = 0x04;
+    enabledB[SC_EVENT_BYTES] = 0x02;
     const ScAutomatonDesc descB{2, 0, b.bytes, enabledB,
         [](ScStateId state, ScEventId id) -> ScStateId { return id == 2 ? 1 : state; },
         nullptr, nullptr, nullptr};
     ScAutomaton plants[]{ScAutomaton(&descA), ScAutomaton(&descB)};
-    const ScEventMask inputs{{0b0111}};
+    const ScEventMask inputs{{0x07}};
     ScEngine engine(plants, 2, nullptr, 0, {}, inputs, onePerStep);
     engine.reset();
 
@@ -193,11 +195,11 @@ void testPlantComposition() {
 }
 
 void testSupervisorComposition() {
-    const ScEventMask first{{0b0011}}, second{{0b0110}}, shared{{0b0010}};
+    const ScEventMask first{{0x03}}, second{{0x06}}, shared{{0x02}};
     const auto desc1 = singleState(first, shared);
     const auto desc2 = singleState(second, shared);
     ScAutomaton supervisors[]{ScAutomaton(&desc1), ScAutomaton(&desc2)};
-    const ScEventMask alphabet{{0b1111}}, plantEnabled{{0b1101}};
+    const ScEventMask alphabet{{0x0f}}, plantEnabled{{0x0d}};
     const auto desc = singleState(alphabet, plantEnabled);
     ScAutomaton plant(&desc);
     ScEngine engine(&plant, 1, supervisors, 2, alphabet, {}, onePerStep);
@@ -210,7 +212,7 @@ void testSupervisorComposition() {
     assert(!scMaskGetBit(enabled, 2));
     assert(scMaskGetBit(enabled, 3));  // Neither supervisor observes e3.
     engine.computeEnabledEvents(enabled);
-    const ScEventMask onlyE3{{0b1000}};
+    const ScEventMask onlyE3{{0x08}};
     assert(scMaskEqual(enabled, onlyE3));  // The plant also forbids e1.
     engine.setControllableRequests(alphabet);
     assert(engine.step(1) == 1);
@@ -222,8 +224,86 @@ Events executed;
 
 void recordEvent(ScEventId id, uint32_t now) { executed.emplace_back(id, now); }
 
+void testEffectiveEnabledSet() {
+    // e0: input vetoed by S; e1: command vetoed by S; e2: command vetoed by P;
+    // e3: allowed command. Leave other bits unclassified, even when P and S agree.
+    ScEventMask alphabet{};
+    scMaskFillAll(alphabet);
+    ScEventMask p = alphabet, s = alphabet;
+    scMaskSetBit(p, 2, false);
+    scMaskSetBit(s, 0, false);
+    scMaskSetBit(s, 1, false);
+    const auto plantDesc = singleState(alphabet, p);
+    const auto supDesc = singleState(alphabet, s);
+    ScAutomaton plant(&plantDesc), supervisor(&supDesc);
+    const ScEventMask inputs{{0x01}}, outputs{{0x0e}}, expected{{0x09}};
+    ScEngine engine(&plant, 1, &supervisor, 1, outputs, inputs, onePerStep);
+    engine.reset();
+    ScEventMask enabled{};
+    engine.computeEnabledEvents(enabled);
+    assert(scMaskEqual(enabled, expected));
+}
+
+unsigned safeCalls;
+
+void testSupervisorDesync() {
+    const ScEventId input = 0, command = 1;
+    const ScEventMask alphabet{{3}}, inputs{{1}}, outputs{{2}};
+    uint8_t plantRows[2 * SC_EVENT_BYTES] = {3};
+    plantRows[SC_EVENT_BYTES] = 2;
+    const ScAutomatonDesc plantDesc{2, 0, alphabet.bytes, plantRows,
+        [](ScStateId, ScEventId id) -> ScStateId { return id == 0 ? 1 : 0; },
+        nullptr, nullptr, nullptr};
+    // The supervisor only expects the input after a command.
+    uint8_t supRows[2 * SC_EVENT_BYTES] = {2};
+    supRows[SC_EVENT_BYTES] = 1;
+    const ScTransitionOffset offsets[] = {0, 1, 2};
+    const ScEventId events[] = {command, input};
+    const ScStateId targets[] = {1, 0};
+    const ScAutomatonDesc supDesc{2, 0, alphabet.bytes, supRows, nullptr,
+        nullptr, nullptr, nullptr, offsets, events, targets};
+    ScAutomaton plant(&plantDesc), supervisor(&supDesc);
+    auto config = onePerStep;
+    config.onSafeOutputs = [] { ++safeCalls; };
+    config.onEventExecuted = recordEvent;
+    ScEngine engine(&plant, 1, &supervisor, 1, outputs, inputs, config);
+    safeCalls = 0;
+    executed.clear();
+    engine.reset();
+    assert(!engine.isSupervisorFaulted() && safeCalls == 0);
+    assert(engine.enqueueUncontrollable(input));
+    assert(engine.step(10) == 1);
+    assert(plant.currentState() == 1 && supervisor.currentState() == 0);
+    assert(engine.isSupervisorFaulted() && engine.supervisorFaultCount() == 1);
+    assert(safeCalls == 1 && engine.impossibleEventCount() == 0);
+
+    assert(engine.requestControllable(command));
+    assert(engine.step(11) == 0);
+    assert(plant.currentState() == 1 && supervisor.currentState() == 0);
+    assert((executed == Events{{input, 10}}));
+    assert(safeCalls == 1);
+    engine.clearFault();
+    assert(!engine.isSupervisorFaulted() && engine.supervisorFaultCount() == 1);
+    assert(engine.step(12) == 1);  // Pending command is now eligible.
+    assert(plant.currentState() == 0 && supervisor.currentState() == 1);
+    assert((executed == Events{{input, 10}, {command, 12}}));
+
+    engine.reset();
+    assert(engine.enqueueUncontrollable(input));
+    assert(engine.step(13) == 1 && engine.isSupervisorFaulted());
+    assert(safeCalls == 2);
+    engine.reset();
+    assert(!engine.isSupervisorFaulted() && engine.supervisorFaultCount() == 0);
+    assert(plant.currentState() == 0 && supervisor.currentState() == 0);
+    assert(engine.requestControllable(command));
+    assert(engine.step(14) == 1 && supervisor.currentState() == 1);
+    assert(engine.enqueueUncontrollable(input));
+    assert(engine.step(15) == 1 && supervisor.currentState() == 0);
+    assert(!engine.isSupervisorFaulted() && safeCalls == 2);
+}
+
 void testFifoAndCap() {
-    const ScEventMask alphabet{{0b1111}}, inputs{{0b1110}}, outputs{{1}};
+    const ScEventMask alphabet{{0x0f}}, inputs{{0x0e}}, outputs{{1}};
     const auto desc = singleState(alphabet, alphabet);
     ScAutomaton plant(&desc);
     auto config = onePerStep;
@@ -259,8 +339,38 @@ void testFifoAndCap() {
     assert(engine.step(60) == 0);
 }
 
+void testRetryEdgeOnFullQueue() {
+    const ScEventMask inputs{{3}};
+    const auto desc = singleState(inputs, inputs);
+    ScAutomaton plant(&desc);
+    auto config = onePerStep;
+    config.onEventExecuted = recordEvent;
+    ScEngine engine(&plant, 1, nullptr, 0, {}, inputs, config);
+    engine.reset();
+    executed.clear();
+    for (size_t i = 0; i < SC_EVENT_QUEUE_CAPACITY; ++i)
+        assert(engine.enqueueUncontrollable(0));
+
+    ScInputChannel channel{};
+    scInputInit(channel, ScTriggerMode::Rising, 0);
+    assert(scInputPollEdge(channel, true, 1));
+    assert(!engine.enqueueUncontrollable(1));  // No acknowledgement on failure.
+    assert(channel.pending && engine.queueOverflowCount() == 1);
+    assert(engine.step(2) == 1);
+    assert(engine.queueSize() == SC_EVENT_QUEUE_CAPACITY - 1);
+    assert(scInputPollEdge(channel, true, 3));  // Same level, no second edge.
+    assert(engine.enqueueUncontrollable(1));
+    scInputAckEdge(channel);
+    assert(!channel.pending && !scInputPollEdge(channel, true, 4));
+    for (size_t i = 0; i < SC_EVENT_QUEUE_CAPACITY; ++i)
+        assert(engine.step(5) == 1);
+    assert(executed.size() == SC_EVENT_QUEUE_CAPACITY + 1);
+    assert(executed.back() == Events::value_type(1, 5));
+    assert(engine.step(6) == 0);
+}
+
 void testScheduling() {
-    const ScEventMask outputs{{0b0101}};
+    const ScEventMask outputs{{0x05}};
     const auto desc = singleState(outputs, outputs);
     ScAutomaton plant(&desc);
     const ScEventId order[]{2, 0};
@@ -289,6 +399,114 @@ void testScheduling() {
 enum class Hook { Enter, Exit, Loop };
 using Hooks = std::vector<std::pair<Hook, ScStateId>>;
 Hooks hooks;
+
+ScEngine* callbackEngine;
+
+void checkReentrancyGuard() {
+    // A command is pending and enabled, so an unguarded step would execute it.
+    assert(callbackEngine->step(99) == 0);
+    callbackEngine->reset();
+    ScEventMask enabled{};
+    callbackEngine->computeEnabledEvents(enabled);
+    const ScEventMask after{{0x06}};
+    assert(scMaskEqual(enabled, after));
+}
+
+void testPostCommitAndReentrancy() {
+    // Initially P blocks e1 and S blocks e2. Both must be enabled by the time
+    // the first supervisor hook runs, even with both caches primed.
+    const ScEventMask alphabet{{7}}, inputs{{1}}, outputs{{6}};
+    uint8_t plantRows[2 * SC_EVENT_BYTES] = {5};
+    uint8_t supRows[2 * SC_EVENT_BYTES] = {3};
+    plantRows[SC_EVENT_BYTES] = supRows[SC_EVENT_BYTES] = 6;
+    const auto advance = [](ScStateId, ScEventId) -> ScStateId { return 1; };
+    const ScAutomatonDesc plantDesc{2, 0, alphabet.bytes, plantRows, advance, nullptr, nullptr, nullptr};
+    const ScAutomatonDesc supDesc{2, 0, alphabet.bytes, supRows, advance,
+        [](ScStateId state) {
+            assert(state == 1);
+            ScEventMask enabled{};
+            callbackEngine->computeEnabledEvents(enabled);
+            const ScEventMask after{{6}};
+            assert(scMaskEqual(enabled, after));
+            hooks.emplace_back(Hook::Enter, state);
+            checkReentrancyGuard();
+        }, nullptr, nullptr};
+    ScAutomaton plant(&plantDesc), supervisor(&supDesc);
+    auto config = onePerStep;
+    config.onEventExecuted = [](ScEventId id, uint32_t now) {
+        recordEvent(id, now);
+        if (id == 0) checkReentrancyGuard();
+    };
+    ScEngine engine(&plant, 1, &supervisor, 1, outputs, inputs, config);
+    callbackEngine = &engine;
+    engine.reset(false);
+    executed.clear();
+    hooks.clear();
+    ScEventMask enabled{};
+    engine.computeEnabledEvents(enabled);
+    assert(scMaskEqual(enabled, inputs));
+    assert(engine.requestControllable(1));
+    assert(engine.enqueueUncontrollable(0));
+    assert(engine.step(10) == 1);
+    assert((hooks == Hooks{{Hook::Enter, 1}}));
+    assert((executed == Events{{0, 10}}));
+    assert(plant.currentState() == 1 && supervisor.currentState() == 1);
+    assert(engine.step(11) == 1);
+    assert((executed == Events{{0, 10}, {1, 11}}));
+    callbackEngine = nullptr;
+    hooks.clear();
+}
+
+void testSelfLoopAction() {
+    const ScEventMask outputs{{2}};
+    auto desc = singleState(outputs, outputs);
+    desc.onEnterState = [](ScStateId state) { hooks.emplace_back(Hook::Enter, state); };
+    desc.onExitState = [](ScStateId state) { hooks.emplace_back(Hook::Exit, state); };
+    ScAutomaton plant(&desc);
+    auto config = onePerStep;
+    config.onEventExecuted = recordEvent;
+    ScEngine engine(&plant, 1, nullptr, 0, outputs, {}, config);
+    engine.reset(false);
+    executed.clear();
+    hooks.clear();
+    assert(engine.requestControllable(1));
+    assert(engine.step(1234) == 1);
+    assert(plant.currentState() == 0 && hooks.empty());
+    assert((executed == Events{{1, 1234}}));
+}
+
+void testBoundedImpossibleEvents() {
+    const ScEventMask alphabet{{3}}, inputs{{1}}, outputs{{2}};
+    auto desc = singleState(alphabet, outputs);
+    desc.onStateLoop = [](ScStateId state) { hooks.emplace_back(Hook::Loop, state); };
+    ScAutomaton plant(&desc);
+    ScEngine engine(&plant, 1, nullptr, 0, outputs, inputs, onePerStep);
+    engine.reset();
+    hooks.clear();
+    assert(engine.requestControllable(1));
+    for (size_t i = 0; i < SC_EVENT_QUEUE_CAPACITY; ++i)
+        assert(engine.enqueueUncontrollable(0));
+    assert(engine.step(1) == 0);
+    assert(engine.queueSize() == 0 && engine.impossibleEventCount() == SC_EVENT_QUEUE_CAPACITY);
+    assert((hooks == Hooks{{Hook::Loop, 0}}));
+
+    // Simulate continuous ISR ingress. Fail on an extra read instead of hanging.
+    static size_t reads;
+    reads = 0;
+    assert(engine.stepWithIngress(2, [](ScEventId& id) {
+        assert(++reads <= SC_EVENT_QUEUE_CAPACITY);
+        id = 0;
+        return true;
+    }) == 0);
+    assert(reads == SC_EVENT_QUEUE_CAPACITY);
+    assert(engine.impossibleEventCount() == 2 * SC_EVENT_QUEUE_CAPACITY);
+    assert((hooks == Hooks{{Hook::Loop, 0}, {Hook::Loop, 0}}));
+    assert(engine.step(3) == 1);  // The command survived both bursts.
+    assert(!engine.isSupervisorFaulted());
+    engine.reset();
+    assert(engine.impossibleEventCount() == 0);
+    hooks.clear();
+}
 
 void testLifecycle() {
     // Exercise the last byte of the state table even for multi-byte masks.
@@ -358,7 +576,8 @@ void testCsrTransitions() {
     // State 0 has 10 outgoing transitions (out-degree > 8 -> binary search path).
     // State 1 has 2 outgoing transitions (out-degree <= 8 -> linear scan path).
     static const uint8_t alpha[SC_EVENT_BYTES] SC_PROGMEM = {0xFF, 0x03};
-    static const uint8_t enabled[2 * SC_EVENT_BYTES] SC_PROGMEM = {0xFF, 0x03, 0x03, 0x00};
+    uint8_t enabled[2 * SC_EVENT_BYTES] = {0xFF, 0x03};
+    enabled[SC_EVENT_BYTES] = 0x03;
     static const ScTransitionOffset offsets[3] SC_PROGMEM = {0, 10, 12};
     static const ScEventId events[12] SC_PROGMEM = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 0, 1};
     static const ScStateId targets[12] SC_PROGMEM = {1, 0, 1, 0, 1, 0, 1, 0, 1, 1, 0, 0};
@@ -395,8 +614,14 @@ int main() {
     testQueue();
     testPlantComposition();
     testSupervisorComposition();
+    testEffectiveEnabledSet();
+    testSupervisorDesync();
     testFifoAndCap();
+    testRetryEdgeOnFullQueue();
     testScheduling();
+    testPostCommitAndReentrancy();
+    testSelfLoopAction();
+    testBoundedImpossibleEvents();
     testLifecycle();
 #endif
 }

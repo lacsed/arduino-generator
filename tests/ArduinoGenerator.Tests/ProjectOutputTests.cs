@@ -148,6 +148,40 @@ public class ProjectOutputTests : GeneratorTest
     }
 
     [Fact]
+    public void FailedPublishRestoresExistingSketchAndUserEdits()
+    {
+        Generate();
+        File.AppendAllText(OutputPath("Factory.ino"), "\n// existing sketch\n");
+        File.AppendAllText(OutputPath("UserHooks.cpp"), "\n// user edit\n");
+        var originals = Directory.GetFiles(Options.OutputDirectory).ToDictionary(path => path, File.ReadAllBytes);
+
+        // A directory blocks the new file even when running as root. Publication
+        // has already moved the old .ino to its backup when this fails.
+        Options.SketchName = "Blocked";
+        Options.OverwriteUserFiles = true;
+        Options.Target = TargetBoard.ArduinoAvr;
+        var obstacle = Directory.CreateDirectory(OutputPath("Blocked.ino"));
+        Assert.ThrowsAny<IOException>(Generate);
+
+        Assert.Equal(originals.Keys.Order(), Directory.GetFiles(Options.OutputDirectory).Order());
+        foreach (var (path, bytes) in originals)
+            Assert.Equal(bytes, File.ReadAllBytes(path));
+        Assert.Equal(obstacle.FullName, Assert.Single(Directory.GetDirectories(Options.OutputDirectory)));
+    }
+
+    [Fact]
+    public void RegenerationWithNewSketchNameRemovesOldIno()
+    {
+        Generate();
+        var original = Read("Factory.ino");
+        Options.SketchName = "Renamed";
+        Generate();
+
+        Assert.Equal(OutputPath("Renamed.ino"), Assert.Single(Directory.GetFiles(Options.OutputDirectory, "*.ino")));
+        Assert.Equal(original, Read("Renamed.ino"));
+    }
+
+    [Fact]
     public void DefaultsSupportArduinoIdeAndAllPlatformIoBoards()
     {
         Generate();

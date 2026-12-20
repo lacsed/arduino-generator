@@ -8,13 +8,15 @@ trap 'rm -f -- "$build_dir/test"; rmdir -- "$build_dir"' EXIT
 templates=../../templates
 core=("$templates/Automaton.cpp" "$templates/ScCore.cpp")
 
-check() {
-    local label=$1
-    shift
+check_standard() {
+    local standard=$1 label=$2
+    shift 2
     printf 'Testing %s...\n' "$label"
-    g++ -std=c++17 -Wall -Wextra -Werror "$@" -I"$templates" "${core[@]}" -o "$build_dir/test"
+    g++ "$standard" -Wall -Wextra -Werror "$@" -I"$templates" "${core[@]}" -o "$build_dir/test"
     "$build_dir/test"
 }
+
+check() { check_standard -std=c++17 "$@"; }
 
 check_fail() {
     local label=$1
@@ -25,6 +27,10 @@ check_fail() {
         exit 1
     fi
 }
+
+check_standard -std=c++11 'C++11 host 8-bit' -DSC_NO_GENERATED_CONFIG -DSC_ARCH_32BIT=0 -DSC_NUM_EVENTS=32 test_sc_core.cpp
+check_standard -std=c++11 'C++11 host 32-bit' -DSC_NO_GENERATED_CONFIG -DSC_ARCH_32BIT=1 -DSC_NUM_EVENTS=32 test_sc_core.cpp
+check_standard -std=c++11 'C++11 AVR mock' -D__AVR__ -Imocks/avr test_avr_compile.cpp
 
 for count in 1 7 8 9 16 17 32; do
     check "host 32-bit SC_NUM_EVENTS=$count" -DSC_NO_GENERATED_CONFIG -DSC_ARCH_32BIT=1 -DSC_NUM_EVENTS="$count" test_sc_core.cpp

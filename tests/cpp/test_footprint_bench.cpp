@@ -5,9 +5,10 @@
 
 static const uint8_t alpha0[SC_EVENT_BYTES] SC_PROGMEM = {0x07, 0x00, 0x00, 0x00};
 static const uint8_t en0[2 * SC_EVENT_BYTES] SC_PROGMEM = {0x03,0,0,0, 0x06,0,0,0};
-static const ScTransitionOffset off0[3] SC_PROGMEM = {0, 1, 2};
-static const ScEventId ev0[2] SC_PROGMEM = {0, 2};
-static const ScStateId tgt0[2] SC_PROGMEM = {1, 0};
+// Event 1 is an uncontrollable self-loop in both rows.
+static const ScTransitionOffset off0[3] SC_PROGMEM = {0, 2, 4};
+static const ScEventId ev0[4] SC_PROGMEM = {0, 1, 1, 2};
+static const ScStateId tgt0[4] SC_PROGMEM = {1, 0, 1, 0};
 
 int main() {
     printf("FOOTPRINT (SC_NUM_EVENTS=%u, SC_ARCH_32BIT=%u):\n",

@@ -8,7 +8,7 @@
 static_assert(SC_HAS_FREERTOS && SC_ENABLE_ESP32_FREERTOS && SC_ESP32_LIGHT_SLEEP && SC_ENABLE_TELEMETRY_SERIAL);
 static_assert(SC_IS_RISCV == (SC_PLATFORM_ESP32_C3 || SC_PLATFORM_ESP32_C6 || SC_PLATFORM_ESP32_H2));
 #elif SC_PLATFORM_AVR
-static_assert(SC_HAS_PROGMEM && !SC_ARCH_32BIT);
+static_assert(SC_HAS_PROGMEM && !SC_ARCH_32BIT, "AVR flash and byte masks");
 #elif SC_PLATFORM_ESP8266
 static_assert(SC_HAS_PROGMEM && SC_ARCH_32BIT && !SC_HAS_FREERTOS);
 #else
@@ -45,10 +45,10 @@ static void checkComposition() {
 }
 
 static void checkWideMasksAndCsr() {
-    static_assert(SC_NUM_EVENTS == 263 && SC_MAX_TRANSITIONS == 256);
-    static_assert(sizeof(ScTransitionOffset) == 2 && sizeof(ScEventId) == 2);
-    static_assert(sizeof(ScMaskUnit) == (SC_PLATFORM_AVR ? 1 : 4));
-    static_assert(EVENT_CHOICE_255 > 31 && EVENT_WIDE_SENSOR > 255);
+    static_assert(SC_NUM_EVENTS == 263 && SC_MAX_TRANSITIONS == 256, "wide model");
+    static_assert(sizeof(ScTransitionOffset) == 2 && sizeof(ScEventId) == 2, "wide IDs");
+    static_assert(sizeof(ScMaskUnit) == (SC_PLATFORM_AVR ? 1 : 4), "mask layout");
+    static_assert(EVENT_CHOICE_255 > 31 && EVENT_WIDE_SENSOR > 255, "high event bits");
     scEngine.reset();
     assert(!scEngine.requestControllable(EVENT_WIDE_SENSOR));
     assert(!scEngine.enqueueUncontrollable(EVENT_CHOICE_255));
@@ -67,7 +67,7 @@ static void checkWideMasksAndCsr() {
 int main() {
     setup();
     loop();
-    static_assert(EVENT_01_START != EVENT_01_START_2);
+    static_assert(EVENT_01_START != EVENT_01_START_2, "distinct event IDs after sanitization");
     assert(std::strcmp(scEventName(EVENT_01_START), "01_start") == 0);
     assert(std::strcmp(scEventName(EVENT_01_START_2), "01-start") == 0);
     checkComposition();

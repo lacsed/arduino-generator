@@ -7,11 +7,12 @@ namespace ArduinoGenerator.Tests;
 
 public class GeneratedModelTests : GeneratorTest
 {
-    private static Dfa SelfLoops(IEnumerable<string> names)
+    private static Dfa SelfLoops(IEnumerable<string> names,
+        Controllability controllability = Controllability.Controllable)
     {
         var state = new State("idle", Marking.Marked);
         var transitions = names.Select(name =>
-            new Transition(state, new Event(name, Controllability.Controllable), state));
+            new Transition(state, new Event(name, controllability), state));
         return new Dfa(transitions, state, "Loops");
     }
 
@@ -22,6 +23,55 @@ public class GeneratedModelTests : GeneratorTest
         var data = Regex.Replace(initializer.Groups[1].Value, @"//[^\n]*", "");
         return data.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
             .Select(value => Convert.ToByte(value, 16)).ToArray();
+    }
+
+    [Fact]
+    public void SameLabelCannotHaveConflictingControllability()
+    {
+        var plant = SelfLoops(["motor"]);
+        var supervisor = SelfLoops(["motor"], Controllability.Uncontrollable);
+        var error = Assert.Throws<InvalidOperationException>(() =>
+            INOGenerator.ConvertDEStoINO([plant], [supervisor], Options));
+        Assert.Contains("motor", error.Message);
+        Assert.Contains("conflicting controllability", error.Message);
+    }
+
+    [Fact]
+    public void StrictModeRejectsSupervisorOnlyEvents()
+    {
+        Options.AllowSupervisorOnlyEvents = false;
+        var error = Assert.Throws<InvalidOperationException>(Generate);
+        Assert.Contains("Supervisor-only event '01_start'", error.Message);
+        Assert.Contains("supervisor_0", error.Message);
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(ushort.MaxValue)]
+    public void RejectsInvalidQueueCapacity(int capacity)
+    {
+        Options.EventQueueCapacity = (ushort)capacity;
+        var error = Assert.Throws<ArgumentOutOfRangeException>(Generate);
+        Assert.Equal(nameof(Options.EventQueueCapacity), error.ParamName);
+    }
+
+    [Theory]
+    [InlineData(1024, "plant_0_enabledByState")]
+    [InlineData(1023, "near-PROGMEM tables")]
+    public void AvrRejectsOversizedIndividualAndCombinedTables(int count, string table)
+    {
+        // 512 global events mean 64 bytes per state. 1024 rows need 65536 bytes;
+        // 1023 fit individually but leave too little space for the other masks.
+        Options.Target = TargetBoard.ArduinoAvr;
+        var states = Enumerable.Range(0, count).Select(i => new State($"s{i}", Marking.Marked)).ToArray();
+        var advance = new Event("advance", Controllability.Controllable);
+        var chain = new Dfa(states.Skip(1).Select((state, i) =>
+            new Transition(states[i], advance, state)), states[0], "Chain");
+        var other = SelfLoops(Enumerable.Range(0, 511).Select(i => $"other_{i}"));
+        var error = Assert.Throws<InvalidOperationException>(() =>
+            INOGenerator.ConvertDEStoINO([chain, other], [], Options));
+        Assert.Contains(table, error.Message);
+        Assert.Contains("16-bit limit", error.Message);
     }
 
     [Fact]
@@ -84,8 +134,17 @@ public class GeneratedModelTests : GeneratorTest
             Assert.Contains($"static const ScTransitionOffset {id}_csrOffsets[3] SC_PROGMEM = {{ 0, 2, 2 }};", source);
             Assert.Contains($"static const ScEventId {id}_csrEvents[2] SC_PROGMEM = {{ 0, 1 }};", source);
             Assert.Contains($"static const ScStateId {id}_csrTargets[2] SC_PROGMEM = {{ 0, 1 }};", source);
-            Assert.Contains($"nullptr, userOnEnter_{id}, userOnExit_{id}, userOnLoop_{id},", source);
+            var loop = id == "plant_1" ? "userOnLoop_plant_1" : "nullptr";
+            Assert.Contains($"nullptr, userOnEnter_{id}, userOnExit_{id}, {loop},", source);
             Assert.Contains($"{id}_csrOffsets, {id}_csrEvents, {id}_csrTargets", source);
+        }
+        Assert.DoesNotContain("userOnLoop_supervisor_", source);
+        Assert.Contains("scUserOnSafeOutputs", source);
+        foreach (var file in new[] { "UserHooks.h", "UserHooks.cpp" })
+        {
+            var hooks = Read(file);
+            Assert.DoesNotContain("userOnLoop_supervisor_", hooks);
+            Assert.Contains("void scUserOnSafeOutputs()", hooks);
         }
     }
 
@@ -154,5 +213,40 @@ public class GeneratedModelTests : GeneratorTest
         Assert.Contains("#define EVENT_A_1_2 1", header);
         Assert.Contains("case EVENT_A_1: return \"a-1\";", source);
         Assert.Contains("case EVENT_A_1_2: return \"a_1\";", source);
+    }
+
+    [Fact]
+    public void CollidingIdentifiersScaleLinearlyAndKeepDeterministicPriorityOrder()
+    {
+        // Fixed-width punctuation patterns all collapse to the same MOVE_TO stem.
+        var labels = Enumerable.Range(0, 500).Select(i =>
+            "move" + Convert.ToString(i, 2).PadLeft(9, '0').Replace('0', '-').Replace('1', '.') + "to").ToArray();
+        Options.ControllablePriorityPolicy = PriorityPolicy.DeterministicPriority;
+
+        long GenerateAndMeasure(int count)
+        {
+            var machine = SelfLoops(labels.Take(count));
+            Options.OutputDirectory = Path.Combine(Root, $"Collisions{count}");
+            Options.ControllablePriorityOrder = labels.Take(count).Reverse().ToList();
+            long before = GC.GetAllocatedBytesForCurrentThread();
+            INOGenerator.ConvertDEStoINO([machine], [], Options);
+            return GC.GetAllocatedBytesForCurrentThread() - before;
+        }
+
+        // Restarting the suffix search at 2 creates a quadratic number of strings.
+        // Allow headroom over 4x growth, without timing filesystem or CI latency.
+        GenerateAndMeasure(16);
+        long small = GenerateAndMeasure(125);
+        long large = GenerateAndMeasure(500);
+        Assert.True(large < 7 * small, $"4x events grew allocations from {small} to {large} bytes");
+
+        var macros = Enumerable.Range(1, labels.Length)
+            .Select(i => i == 1 ? "EVENT_MOVE_TO" : $"EVENT_MOVE_TO_{i}").ToArray();
+        Assert.Equal(macros.Select((macro, id) => $"#define {macro} {id}"),
+            File.ReadLines(OutputPath("ScGeneratedModel.h")).Where(line => line.StartsWith("#define EVENT_")));
+        var source = Read("ScGeneratedModel.cpp");
+        Assert.Contains("ScPriorityPolicy::DeterministicPriority", source);
+        Assert.Contains($"controllablePriorityOrder[] = {{ {string.Join(", ", macros.Reverse())} }};", source);
+        Assert.Contains("controllablePriorityOrder, 500,", source);
     }
 }
