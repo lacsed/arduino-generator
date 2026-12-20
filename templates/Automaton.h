@@ -27,15 +27,18 @@ struct ScAutomatonDesc {
     const ScTransitionOffset* csrOffsets;
     const ScEventId* csrEvents;
     const ScStateId* csrTargets;
+    // Optional state-to-row mapping for deduplicated enabledByState masks.
+    const ScStateId* enabledRowIndex;
 
     constexpr ScAutomatonDesc(ScStateId count, ScStateId initial, const uint8_t* alphabet,
                               const uint8_t* enabled, ScTransitionFn transition,
                               ScStateHookFn enter, ScStateHookFn exit, ScStateHookFn loop,
                               const ScTransitionOffset* offsets = nullptr,
-                              const ScEventId* events = nullptr, const ScStateId* targets = nullptr)
+                              const ScEventId* events = nullptr, const ScStateId* targets = nullptr,
+                              const ScStateId* rowIndex = nullptr)
         : numStates(count), initialState(initial), alphabetMask(alphabet), enabledByState(enabled),
           transitionFn(transition), onEnterState(enter), onExitState(exit), onStateLoop(loop),
-          csrOffsets(offsets), csrEvents(events), csrTargets(targets) {}
+          csrOffsets(offsets), csrEvents(events), csrTargets(targets), enabledRowIndex(rowIndex) {}
 };
 
 class ScAutomaton {

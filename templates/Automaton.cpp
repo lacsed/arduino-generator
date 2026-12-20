@@ -21,18 +21,15 @@ void ScAutomaton::getAlphabet(ScEventMask& out) const {
     else scMaskZero(out);
 }
 
-void ScAutomaton::getEnabledEvents(ScEventMask& out) const {
-    if (desc_ && desc_->enabledByState) {
-        scMaskFromProgmem(out, desc_->enabledByState + static_cast<uint32_t>(state_) * SC_EVENT_BYTES);
-    } else {
-        scMaskZero(out);
-    }
-}
-
 namespace {
 template <typename T>
 inline T readTable(const T* entry) {
     return sizeof(T) == 1 ? SC_READ_BYTE(entry) : SC_READ_WORD(entry);
+}
+
+inline const uint8_t* enabledRow(const ScAutomatonDesc& desc, ScStateId state) {
+    const ScStateId row = desc.enabledRowIndex ? readTable(desc.enabledRowIndex + state) : state;
+    return desc.enabledByState + static_cast<uint32_t>(row) * SC_EVENT_BYTES;
 }
 
 bool lookupTransition(const ScAutomatonDesc& desc, ScStateId state, ScEventId eventId,
@@ -64,6 +61,20 @@ bool lookupTransition(const ScAutomatonDesc& desc, ScStateId state, ScEventId ev
 }
 } // namespace
 
+void ScAutomaton::getEnabledEvents(ScEventMask& out) const {
+    if (desc_ && desc_->enabledByState) {
+        scMaskFromProgmem(out, enabledRow(*desc_, state_));
+        return;
+    }
+
+    scMaskZero(out);
+    if (desc_ && desc_->csrOffsets && desc_->csrEvents) {
+        ScTransitionOffset start = readTable(desc_->csrOffsets + state_);
+        const ScTransitionOffset end = readTable(desc_->csrOffsets + state_ + 1);
+        for (; start < end; ++start) scMaskSetBit(out, readTable(desc_->csrEvents + start));
+    }
+}
+
 ScApplyResult ScAutomaton::tryResolveEvent(ScEventId eventId, ScStateId& nextState) const {
     nextState = state_;
     if (!desc_ || !desc_->alphabetMask) return ScApplyResult::NotInAlphabet;
@@ -78,8 +89,7 @@ ScApplyResult ScAutomaton::tryResolveEvent(ScEventId eventId, ScStateId& nextSta
     ScStateId next;
     if (desc_->transitionFn) {
         // Legacy transition functions may return the current state for disabled events.
-        const uint32_t offset = static_cast<uint32_t>(state_) * SC_EVENT_BYTES + (index >> 3);
-        if (desc_->enabledByState && !(SC_READ_BYTE(desc_->enabledByState + offset) & bit))
+        if (desc_->enabledByState && !(SC_READ_BYTE(enabledRow(*desc_, state_) + (index >> 3)) & bit))
             return ScApplyResult::MissingTransition;
         next = desc_->transitionFn(state_, eventId);
     } else if (!lookupTransition(*desc_, state_, eventId, next)) {

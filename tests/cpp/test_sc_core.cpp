@@ -164,6 +164,74 @@ ScAutomatonDesc singleState(const ScEventMask& alphabet, const ScEventMask& enab
 
 constexpr ScEngineConfig onePerStep{ScPriorityPolicy::RoundRobin, 1, nullptr, 0, nullptr};
 
+void checkCompressedMasks(const ScAutomatonDesc& dense, const ScAutomatonDesc& compressed) {
+    ScAutomaton reference(&dense), plant(&compressed);
+    ScEventMask inputs{};
+    scMaskFillAll(inputs);
+    ScEngine baseline(&reference, 1, nullptr, 0, {}, inputs, onePerStep);
+    ScEngine engine(&plant, 1, nullptr, 0, {}, inputs, onePerStep);
+
+    for (ScStateId state = 0; state < dense.numStates; ++state) {
+        reference.commitState(state);
+        plant.commitState(state);
+        ScEventMask expected{}, actual = inputs;  // A sparse or empty row must clear stale bits.
+        reference.getEnabledEvents(expected);
+        plant.getEnabledEvents(actual);
+        assert(scMaskEqual(actual, expected));
+
+        // Try every event independently, including disabled events and terminal states.
+        for (size_t i = 0; i < SC_NUM_EVENTS; ++i) {
+            const ScEventId id = static_cast<ScEventId>(i);
+            baseline.reset();
+            engine.reset();
+            reference.commitState(state);
+            plant.commitState(state);
+            ScStateId next, target;
+            assert(reference.tryResolveEvent(id, next) == plant.tryResolveEvent(id, target));
+            assert(next == target);
+            assert(baseline.enqueueUncontrollable(id));
+            assert(engine.enqueueUncontrollable(id));
+            const uint8_t fired = baseline.step(1);
+            assert(fired == scMaskGetBit(expected, i));
+            assert(engine.step(1) == fired);
+            assert(plant.currentState() == reference.currentState());
+            assert(engine.impossibleEventCount() == baseline.impossibleEventCount());
+        }
+    }
+}
+
+void testDeduplicatedMasks() {
+    static const uint8_t alphabet[SC_EVENT_BYTES] SC_PROGMEM = {0x0f};
+    static const ScStateId rowIndex[] SC_PROGMEM = {1, 0, 0, 1};
+    uint8_t rows[2 * SC_EVENT_BYTES] = {0x05};
+    rows[SC_EVENT_BYTES] = 0x0a;
+    uint8_t denseRows[4 * SC_EVENT_BYTES] = {0x0a};
+    denseRows[SC_EVENT_BYTES] = denseRows[2 * SC_EVENT_BYTES] = 0x05;
+    denseRows[3 * SC_EVENT_BYTES] = 0x0a;
+    const auto advance = [](ScStateId state, ScEventId) -> ScStateId { return (state + 1) % 4; };
+    const ScAutomatonDesc dense{4, 0, alphabet, denseRows, advance, nullptr, nullptr, nullptr};
+    const ScAutomatonDesc compressed{4, 0, alphabet, rows, advance, nullptr, nullptr, nullptr,
+                                     nullptr, nullptr, nullptr, rowIndex};
+    checkCompressedMasks(dense, compressed);
+}
+
+void testCsrDerivedMasks() {
+    constexpr ScEventId last = SC_NUM_EVENTS - 1;
+    static const ScTransitionOffset offsets[] SC_PROGMEM = {0, 2, 2, 3};
+    static const ScEventId events[] SC_PROGMEM = {0, last, 1};
+    static const ScStateId targets[] SC_PROGMEM = {1, 2, 0};
+    ScEventMask alphabet{};
+    scMaskFillAll(alphabet);
+    uint8_t denseRows[3 * SC_EVENT_BYTES] = {0x01};
+    denseRows[last / 8] |= 1U << (last % 8);
+    denseRows[2 * SC_EVENT_BYTES] = 0x02;
+    const ScAutomatonDesc dense{3, 0, alphabet.bytes, denseRows, nullptr, nullptr, nullptr, nullptr,
+                                offsets, events, targets};
+    const ScAutomatonDesc derived{3, 0, alphabet.bytes, nullptr, nullptr, nullptr, nullptr, nullptr,
+                                  offsets, events, targets};
+    checkCompressedMasks(dense, derived);
+}
+
 void testPlantComposition() {
     const ScEventMask a{{0x03}}, b{{0x06}};
     const auto descA = singleState(a, a);
@@ -612,6 +680,8 @@ int main() {
 #endif
 #if SC_NUM_EVENTS >= 4
     testQueue();
+    testDeduplicatedMasks();
+    testCsrDerivedMasks();
     testPlantComposition();
     testSupervisorComposition();
     testEffectiveEnabledSet();
