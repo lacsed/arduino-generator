@@ -39,6 +39,8 @@ namespace PFC_Final
         public ushort EventQueueCapacity { get; set; } = 16;
         public PriorityPolicy ControllablePriorityPolicy { get; set; } = PriorityPolicy.RoundRobin;
         public List<string> ControllablePriorityOrder { get; set; } = new List<string>();
+        /// <summary>Keep legacy supervisor-local events. Set false to reject events no plant can execute.</summary>
+        public bool AllowSupervisorOnlyEvents { get; set; } = true;
 
         public bool OverwriteUserFiles { get; set; } = false;
         public bool GeneratePlatformIoIni { get; set; } = true;
