@@ -2,7 +2,7 @@
 
 #include "ScConfig.h"
 
-#if defined(__AVR__) || defined(SC_TARGET_AVR)
+#if SC_PLATFORM_AVR
 #include <Arduino.h>
 #include <avr/interrupt.h>
 #include <avr/sleep.h>

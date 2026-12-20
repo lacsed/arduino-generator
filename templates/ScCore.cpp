@@ -3,10 +3,16 @@
 ScEngine::ScEngine(ScAutomaton* plants, size_t numPlants, ScAutomaton* supervisors,
                    size_t numSupervisors, const ScEventMask& controllableMask,
                    const ScEventMask& uncontrollableMask, const ScEngineConfig& config)
-    : plants_(plants), numPlants_(plants ? numPlants : 0),
-      supervisors_(supervisors), numSupervisors_(supervisors ? numSupervisors : 0),
-      controllableMask_(controllableMask), uncontrollableMask_(uncontrollableMask),
-      config_(config) {}
+    : plants_(plants), supervisors_(supervisors), numPlants_(plants ? numPlants : 0),
+      numSupervisors_(supervisors ? numSupervisors : 0), config_(config),
+      controllableMask_(controllableMask), uncontrollableMask_(uncontrollableMask) {
+    // Machine descriptors and alphabets stay fixed for the engine's lifetime.
+    for (size_t i = 0; i < numPlants_; ++i) {
+        ScEventMask alphabet;
+        plants_[i].getAlphabet(alphabet);
+        scMaskOr(plantAlphabetUnion_, plantAlphabetUnion_, alphabet);
+    }
+}
 
 void ScEngine::reset(bool invokeEnterHooks) {
     queue_.clear();
@@ -14,38 +20,50 @@ void ScEngine::reset(bool invokeEnterHooks) {
     rrCursor_ = 0;
     for (size_t i = 0; i < numPlants_; ++i) plants_[i].reset(invokeEnterHooks);
     for (size_t i = 0; i < numSupervisors_; ++i) supervisors_[i].reset(invokeEnterHooks);
+    plantCacheDirty_ = true;
+    supCacheDirty_ = true;
 }
 
 // A component only constrains events in its own alphabet.
-static void intersectEnabled(const ScAutomaton* machines, size_t count,
-                             ScEventMask& out, ScEventMask* unionAlphabet) {
-    scMaskFillAll(out);
+static void intersectEnabled(const ScAutomaton* machines, size_t count, ScEventMask& out) {
     for (size_t i = 0; i < count; ++i) {
         ScEventMask alphabet, enabled;
         machines[i].getAlphabet(alphabet);
         machines[i].getEnabledEvents(enabled);
-        if (unionAlphabet) scMaskOr(*unionAlphabet, *unionAlphabet, alphabet);
         scMaskNot(alphabet, alphabet);
         scMaskOr(enabled, enabled, alphabet);
         scMaskAnd(out, out, enabled);
     }
 }
 
+const ScEventMask& ScEngine::plantEnabled() const {
+    if (plantCacheDirty_) {
+        cachedPlantEnabled_ = plantAlphabetUnion_;
+        intersectEnabled(plants_, numPlants_, cachedPlantEnabled_);
+        plantCacheDirty_ = false;
+    }
+    return cachedPlantEnabled_;
+}
+
+const ScEventMask& ScEngine::supervisorEnabled() const {
+    if (supCacheDirty_) {
+        scMaskFillAll(cachedSupEnabled_);
+        intersectEnabled(supervisors_, numSupervisors_, cachedSupEnabled_);
+        supCacheDirty_ = false;
+    }
+    return cachedSupEnabled_;
+}
+
 void ScEngine::computePlantEnabled(ScEventMask& out) const {
-    ScEventMask unionAlphabet{};
-    intersectEnabled(plants_, numPlants_, out, &unionAlphabet);
-    scMaskAnd(out, out, unionAlphabet);
+    out = plantEnabled();
 }
 
 void ScEngine::computeSupervisorEnabled(ScEventMask& out) const {
-    intersectEnabled(supervisors_, numSupervisors_, out, nullptr);
+    out = supervisorEnabled();
 }
 
 void ScEngine::computeEnabledEvents(ScEventMask& out) const {
-    ScEventMask allowed;
-    computePlantEnabled(out);
-    computeSupervisorEnabled(allowed);
-    scMaskAnd(out, out, allowed);
+    scMaskAnd(out, plantEnabled(), supervisorEnabled());
 }
 
 bool ScEngine::enqueueUncontrollable(ScEventId eventId) {
@@ -75,10 +93,10 @@ bool ScEngine::selectControllable(ScEventId& eventId) {
     ScEventMask candidates;
     computeEnabledEvents(candidates);
     scMaskAnd(candidates, candidates, requests_);
-    if (scMaskIsZero(candidates)) return false;
 
     const bool roundRobin = config_.controllablePolicy == ScPriorityPolicy::RoundRobin;
     if (!roundRobin && config_.controllablePriorityOrder) {
+        if (scMaskIsZero(candidates)) return false;
         for (size_t i = 0; i < config_.controllablePriorityCount; ++i) {
             const ScEventId id = config_.controllablePriorityOrder[i];
             if (scMaskGetBit(candidates, id)) {
@@ -89,23 +107,28 @@ bool ScEngine::selectControllable(ScEventId& eventId) {
     }
 
     // Unlisted priorities use ascending event IDs. Wrap without a divide on AVR.
-    const size_t count = SC_NUM_EVENTS;
-    size_t index = roundRobin ? rrCursor_ : 0;
-    for (size_t scanned = 0; scanned < count; ++scanned) {
-        const size_t next = index + 1U == count ? 0 : index + 1U;
-        if (scMaskGetBit(candidates, index)) {
-            eventId = static_cast<ScEventId>(index);
-            if (roundRobin) rrCursor_ = static_cast<ScEventId>(next);
-            return true;
-        }
-        index = next;
+    const size_t start = roundRobin ? rrCursor_ : 0;
+    size_t index;
+    if (!scMaskFindNextSetBit(candidates, start, index) &&
+        (!start || !scMaskFindNextSetBit(candidates, 0, index))) return false;
+    eventId = static_cast<ScEventId>(index);
+    if (roundRobin) {
+        rrCursor_ = static_cast<ScEventId>(index + 1U == SC_NUM_EVENTS ? 0 : index + 1U);
     }
-    return false;
+    return true;
+}
+
+static void applyToGroup(ScAutomaton* machines, size_t count, ScEventId eventId, bool& dirty) {
+    for (size_t i = 0; i < count; ++i) {
+        const ScStateId before = machines[i].currentState();
+        machines[i].applyEvent(eventId);
+        if (machines[i].currentState() != before) dirty = true;
+    }
 }
 
 void ScEngine::execute(ScEventId eventId, uint32_t nowMs) {
-    for (size_t i = 0; i < numSupervisors_; ++i) supervisors_[i].applyEvent(eventId);
-    for (size_t i = 0; i < numPlants_; ++i) plants_[i].applyEvent(eventId);
+    applyToGroup(supervisors_, numSupervisors_, eventId, supCacheDirty_);
+    applyToGroup(plants_, numPlants_, eventId, plantCacheDirty_);
     if (config_.onEventExecuted) config_.onEventExecuted(eventId, nowMs);
 }
 
@@ -118,9 +141,7 @@ uint8_t ScEngine::step(uint32_t nowMs) {
         if (queue_.pop(eventId)) {
             // Physical occurrences cannot be vetoed by a supervisor. Recheck
             // against the current plant state after every preceding transition.
-            ScEventMask possible;
-            computePlantEnabled(possible);
-            if (!scMaskGetBit(uncontrollableMask_, eventId) || !scMaskGetBit(possible, eventId)) continue;
+            if (!scMaskGetBit(uncontrollableMask_, eventId) || !scMaskGetBit(plantEnabled(), eventId)) continue;
         } else {
             if (!selectControllable(eventId)) break;
             clearControllableRequest(eventId);

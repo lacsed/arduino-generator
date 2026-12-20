@@ -11,6 +11,7 @@ struct ScTelemetryEvent {
 #if defined(SC_ENABLE_TELEMETRY) || defined(SC_ENABLE_TELEMETRY_SERIAL) || \
     defined(SC_ENABLE_TELEMETRY_MQTT) || defined(SC_ENABLE_TELEMETRY_BLE) || \
     defined(SC_ENABLE_TELEMETRY_ESPNOW)
+// Validate the selected transports against the target's radio capabilities.
 #include "ScTransport.h"
 #include <stdio.h>
 

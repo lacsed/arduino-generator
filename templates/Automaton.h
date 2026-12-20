@@ -5,7 +5,13 @@
 typedef ScStateId (*ScTransitionFn)(ScStateId state, ScEventId eventId);
 typedef void (*ScStateHookFn)(ScStateId state);
 
-// Descriptors live in RAM; both byte tables live in program memory on AVR.
+#if defined(SC_MAX_TRANSITIONS) && SC_MAX_TRANSITIONS <= 255U
+typedef uint8_t ScTransitionOffset;
+#else
+typedef uint16_t ScTransitionOffset;
+#endif
+
+// Keep the original eight aggregate fields in order. All tables may live in flash.
 struct ScAutomatonDesc {
     ScStateId numStates;
     ScStateId initialState;
@@ -15,6 +21,10 @@ struct ScAutomatonDesc {
     ScStateHookFn onEnterState;
     ScStateHookFn onExitState;
     ScStateHookFn onStateLoop;
+    // numStates + 1 row offsets. Event IDs are sorted within each row.
+    const ScTransitionOffset* csrOffsets = nullptr;
+    const ScEventId* csrEvents = nullptr;
+    const ScStateId* csrTargets = nullptr;
 };
 
 class ScAutomaton {

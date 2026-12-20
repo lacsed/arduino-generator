@@ -2,10 +2,14 @@
 
 #include "ScConfig.h"
 
-#if defined(__AVR__) || defined(SC_TARGET_AVR)
+#if SC_PLATFORM_AVR
 #include "ScHalAvr.h"
-#elif defined(ESP32) || defined(SC_TARGET_ESP32)
+#elif SC_PLATFORM_ESP8266
+#include "ScHalEsp8266.h"
+#elif SC_PLATFORM_ESP32
 #include "ScHalEsp32.h"
+#elif SC_PLATFORM_ARDUINO_GENERIC
+#include "ScHalArduinoGeneric.h"
 #elif defined(SC_HOST_HAL_HEADER)
 #include SC_HOST_HAL_HEADER
 #else

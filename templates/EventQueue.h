@@ -2,18 +2,24 @@
 
 #include "ScConfig.h"
 #include <stddef.h>
-#ifdef __AVR__
+#if SC_PLATFORM_AVR
 #include <avr/interrupt.h>
 #else
 #include <atomic>
 #endif
 
+// Avoid a dependency on <type_traits> on AVR.
+template <bool Small> struct ScQueueIndex { using Type = uint16_t; };
+template <> struct ScQueueIndex<true> { using Type = uint8_t; };
+
 // One producer and one consumer. On AVR, mask interrupts for the whole
 // operation so that foreground and ISR pushes can also share a queue.
 template <size_t Capacity = SC_EVENT_QUEUE_CAPACITY>
 class ScEventQueueT {
-    static_assert(Capacity > 0 && Capacity < SIZE_MAX, "Invalid queue capacity");
-#ifdef __AVR__
+    static_assert(Capacity > 0 && Capacity < SIZE_MAX && Capacity <= UINT16_MAX,
+                  "Invalid queue capacity");
+    using Index = typename ScQueueIndex<(Capacity < 256U)>::Type;
+#if SC_PLATFORM_AVR
     struct Guard {
         uint8_t saved = SREG;
         Guard() { cli(); }
@@ -26,19 +32,19 @@ class ScEventQueueT {
 #endif
 
     // The spare slot distinguishes empty from full without a shared count.
-    ScEventId buffer_[Capacity + 1U];
-    volatile Counter<size_t> head_{0};
-    volatile Counter<size_t> tail_{0};
     volatile Counter<uint32_t> overflowCount_{0};
+    volatile Counter<Index> head_{0};
+    volatile Counter<Index> tail_{0};
+    ScEventId buffer_[Capacity + 1U];
 
-    static size_t next(size_t index) { return index == Capacity ? 0 : index + 1U; }
+    static Index next(Index index) { return index == Capacity ? 0 : index + 1U; }
 
 public:
     bool push(ScEventId eventId) {
         Guard guard;
         (void)guard;
-        const size_t head = head_;
-        const size_t after = next(head);
+        const Index head = head_;
+        const Index after = next(head);
         if (after == tail_) {
             ++overflowCount_;
             return false;
@@ -53,7 +59,7 @@ public:
     bool pop(ScEventId& eventId) {
         Guard guard;
         (void)guard;
-        const size_t tail = tail_;
+        const Index tail = tail_;
         if (tail == head_) return false;
         eventId = buffer_[tail];
         tail_ = next(tail);
@@ -81,7 +87,7 @@ public:
     void clear() {
         Guard guard;
         (void)guard;
-        tail_ = static_cast<size_t>(head_);
+        tail_ = static_cast<Index>(head_);
         overflowCount_ = 0;
     }
 };

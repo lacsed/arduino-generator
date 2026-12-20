@@ -24,6 +24,9 @@ private:
 #endif
 
 #ifdef SC_ENABLE_TELEMETRY_MQTT
+#if !SC_HAS_WIFI
+#error "MQTT telemetry requires Wi-Fi support (not available on this target)"
+#endif
 // Accepts a connected PubSubClient-compatible client and a persistent topic.
 template <typename Client>
 class ScMqttTransport : public IScTransport {
@@ -39,6 +42,9 @@ private:
 #endif
 
 #ifdef SC_ENABLE_TELEMETRY_BLE
+#if !SC_HAS_BLE
+#error "BLE telemetry requires Bluetooth LE support (not available on this target)"
+#endif
 template <typename Characteristic>
 class ScBleTransport : public IScTransport {
 public:
@@ -55,6 +61,9 @@ private:
 #endif
 
 #ifdef SC_ENABLE_TELEMETRY_ESPNOW
+#if !SC_HAS_ESPNOW
+#error "ESP-NOW telemetry requires Wi-Fi/ESP-NOW support (not available on this target)"
+#endif
 // Pass esp_now_send and the address of an already registered peer.
 class ScEspNowTransport : public IScTransport {
 public:

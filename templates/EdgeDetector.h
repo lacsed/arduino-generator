@@ -5,17 +5,17 @@
 enum class ScTriggerMode : uint8_t { Rising = 0, Falling = 1, LevelHigh = 2, LevelLow = 3 };
 
 struct ScInputChannel {
-    bool stableState;
-    bool lastRawState;
-    bool initialized;
     uint32_t lastChangeMs;
     uint16_t debounceMs;
     ScTriggerMode mode;
+    bool stableState;
+    bool lastRawState;
+    bool initialized;
 };
 
 inline void scInputInit(ScInputChannel& ch, ScTriggerMode mode, uint16_t debounceMs,
                         bool initialLevel = false, uint32_t nowMs = 0) {
-    ch = {initialLevel, initialLevel, true, nowMs, debounceMs, mode};
+    ch = {nowMs, debounceMs, mode, initialLevel, initialLevel, true};
 }
 
 inline bool scInputUpdate(ScInputChannel& ch, bool rawLevel, uint32_t nowMs) {

@@ -6,7 +6,7 @@
 #endif
 #endif
 
-#include <stdint.h>
+#include "ScPlatform.h"
 
 #ifndef SC_NUM_EVENTS
 #define SC_NUM_EVENTS 8U
@@ -26,6 +26,9 @@
 #ifndef SC_DEFAULT_DEBOUNCE_MS
 #define SC_DEFAULT_DEBOUNCE_MS 20U
 #endif
+#ifndef SC_AVOID_SLEEP_WITH_USB_CDC
+#define SC_AVOID_SLEEP_WITH_USB_CDC 1
+#endif
 
 #if SC_NUM_EVENTS <= 255U
 typedef uint8_t ScEventId;
@@ -36,21 +39,4 @@ typedef uint16_t ScEventId;
 typedef uint8_t ScStateId;
 #else
 typedef uint16_t ScStateId;
-#endif
-
-#ifdef __AVR__
-#include <avr/pgmspace.h>
-#define SC_PROGMEM PROGMEM
-#define SC_READ_BYTE(addr) pgm_read_byte(addr)
-#define SC_READ_WORD(addr) pgm_read_word(addr)
-#else
-#define SC_PROGMEM
-#define SC_READ_BYTE(addr) (*(const uint8_t*)(addr))
-#define SC_READ_WORD(addr) (*(const uint16_t*)(addr))
-#endif
-
-#ifdef ESP32
-#define SC_IRAM_ATTR IRAM_ATTR
-#else
-#define SC_IRAM_ATTR
 #endif

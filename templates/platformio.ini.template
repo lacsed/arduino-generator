@@ -11,12 +11,45 @@ build_flags = -std=gnu++17
 [env:uno]
 platform = atmelavr
 board = uno
+build_flags = ${env.build_flags} -DSC_TARGET_AVR
 
 [env:megaatmega2560]
 platform = atmelavr
 board = megaatmega2560
+build_flags = ${env.build_flags} -DSC_TARGET_AVR
+
+[env:esp8266]
+platform = espressif8266
+board = d1_mini
+build_flags = ${env.build_flags} -DSC_TARGET_ESP8266
 
 [env:esp32dev]
 platform = espressif32
 board = esp32dev
-build_flags = ${env.build_flags} -DSC_ENABLE_ESP32_FREERTOS
+build_flags = ${env.build_flags} -DSC_TARGET_ESP32_CLASSIC -DSC_ENABLE_ESP32_FREERTOS
+
+[env:esp32-s2-saola-1]
+platform = espressif32
+board = esp32-s2-saola-1
+build_flags = ${env.build_flags} -DSC_TARGET_ESP32_S2 -DSC_ENABLE_ESP32_FREERTOS
+
+[env:esp32-s3-devkitc-1]
+platform = espressif32
+board = esp32-s3-devkitc-1
+build_flags = ${env.build_flags} -DSC_TARGET_ESP32_S3 -DSC_ENABLE_ESP32_FREERTOS
+
+[env:esp32-c3-devkitm-1]
+platform = espressif32
+board = esp32-c3-devkitm-1
+build_flags = ${env.build_flags} -DSC_TARGET_ESP32_C3 -DSC_ENABLE_ESP32_FREERTOS
+
+; C6 and H2 require Arduino-ESP32 3.x.
+[env:esp32-c6-devkitc-1]
+platform = https://github.com/pioarduino/platform-espressif32/releases/download/stable/platform-espressif32.zip
+board = esp32-c6-devkitc-1
+build_flags = ${env.build_flags} -DSC_TARGET_ESP32_C6 -DSC_ENABLE_ESP32_FREERTOS
+
+[env:esp32-h2-devkitm-1]
+platform = https://github.com/pioarduino/platform-espressif32/releases/download/stable/platform-espressif32.zip
+board = esp32-h2-devkitm-1
+build_flags = ${env.build_flags} -DSC_TARGET_ESP32_H2 -DSC_ENABLE_ESP32_FREERTOS

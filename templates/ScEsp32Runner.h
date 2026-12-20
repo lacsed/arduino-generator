@@ -2,7 +2,7 @@
 
 #include "ScConfig.h"
 
-#if defined(ESP32) && defined(SC_ENABLE_ESP32_FREERTOS)
+#if SC_PLATFORM_ESP32 && SC_HAS_FREERTOS && defined(SC_ENABLE_ESP32_FREERTOS)
 #include <esp_attr.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/queue.h>

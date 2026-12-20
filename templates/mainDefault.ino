@@ -1,7 +1,7 @@
 #include "ScConfig.h"
 #include "ScHal.h"
 #include "ScCore.h"
-#if defined(ESP32) && defined(SC_ENABLE_ESP32_FREERTOS)
+#if SC_PLATFORM_ESP32 && SC_HAS_FREERTOS && defined(SC_ENABLE_ESP32_FREERTOS)
 #include "ScEsp32Runner.h"
 static bool runnerStarted = false;
 #endif
@@ -37,14 +37,14 @@ void setup() {
     // Other transports can call ScTelemetry::begin() from scUserSetup.
     scUserSetup(*scEngine);
     scEngine->reset();
-#if defined(ESP32) && defined(SC_ENABLE_ESP32_FREERTOS)
+#if SC_PLATFORM_ESP32 && SC_HAS_FREERTOS && defined(SC_ENABLE_ESP32_FREERTOS)
     ScEsp32RunnerConfig cfg;
     runnerStarted = ScEsp32Runner::start(scEngine, pollInputs, cfg);
 #endif
 }
 
 void loop() {
-#if defined(ESP32) && defined(SC_ENABLE_ESP32_FREERTOS)
+#if SC_PLATFORM_ESP32 && SC_HAS_FREERTOS && defined(SC_ENABLE_ESP32_FREERTOS)
     if (runnerStarted) {
         scHalDelayMs(100);
         return;

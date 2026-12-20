@@ -7,11 +7,18 @@ enum class ScPriorityPolicy : uint8_t { RoundRobin = 0, DeterministicPriority = 
 typedef void (*ScEventCallbackFn)(ScEventId eventId, uint32_t timestampMs);
 
 struct ScEngineConfig {
+    const ScEventId* controllablePriorityOrder;
+    ScEventCallbackFn onEventExecuted;
+    uint16_t controllablePriorityCount;
     ScPriorityPolicy controllablePolicy;
     uint8_t maxTransitionsPerCycle;
-    const ScEventId* controllablePriorityOrder;
-    uint16_t controllablePriorityCount;
-    ScEventCallbackFn onEventExecuted;
+
+    // Preserve the original positional initialization order while grouping pointers.
+    constexpr ScEngineConfig(ScPriorityPolicy policy = ScPriorityPolicy::RoundRobin,
+                             uint8_t limit = 0, const ScEventId* order = nullptr,
+                             uint16_t count = 0, ScEventCallbackFn callback = nullptr)
+        : controllablePriorityOrder(order), onEventExecuted(callback),
+          controllablePriorityCount(count), controllablePolicy(policy), maxTransitionsPerCycle(limit) {}
 };
 
 class ScEngine {
@@ -34,17 +41,24 @@ public:
     size_t queueSize() const { return queue_.size(); }
 
 private:
+    const ScEventMask& plantEnabled() const;
+    const ScEventMask& supervisorEnabled() const;
     bool selectControllable(ScEventId& eventId);
     void execute(ScEventId eventId, uint32_t nowMs);
 
     ScAutomaton* plants_;
-    size_t numPlants_;
     ScAutomaton* supervisors_;
+    size_t numPlants_;
     size_t numSupervisors_;
-    ScEventMask controllableMask_;
-    ScEventMask uncontrollableMask_;
     ScEngineConfig config_;
     ScEventQueue queue_;
+    ScEventMask controllableMask_;
+    ScEventMask uncontrollableMask_;
+    ScEventMask plantAlphabetUnion_{};
+    mutable ScEventMask cachedPlantEnabled_{};
+    mutable ScEventMask cachedSupEnabled_{};
     ScEventMask requests_{};
     ScEventId rrCursor_ = 0;
+    mutable bool plantCacheDirty_ = true;
+    mutable bool supCacheDirty_ = true;
 };
