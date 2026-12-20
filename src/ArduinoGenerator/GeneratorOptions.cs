@@ -13,8 +13,11 @@ namespace PFC_Final
         Esp32C3,
         Esp32C6,
         Esp32H2,
-        ArduinoGeneric
+        ArduinoGeneric,
+        ArduinoUno,
+        ArduinoMega2560
     }
+    public enum TableCompressionMode { Auto = 0, None = 1, DeduplicatedMasks = 2, CsrDerived = 3 }
     public enum TriggerMode { Rising, Falling, LevelHigh, LevelLow }
     public enum PriorityPolicy { RoundRobin, DeterministicPriority }
 
@@ -33,6 +36,19 @@ namespace PFC_Final
         }
 
         public TargetBoard Target { get; set; } = TargetBoard.Auto;
+        // The legacy void API emitted dense tables before compression was configurable.
+        internal TableCompressionMode? ExplicitCompression { get; private set; }
+        /// <summary>Defaults to Auto in Analyze and Generate. Set explicitly to opt into
+        /// compression with the legacy ConvertDEStoINO overloads.</summary>
+        public TableCompressionMode TableCompression
+        {
+            get => ExplicitCompression ?? TableCompressionMode.Auto;
+            set => ExplicitCompression = value;
+        }
+        /// <summary>Maximum reachable joint states to analyze. Zero skips behavioral checks.</summary>
+        public int MaxAnalysisStates { get; set; } = 50_000;
+        public bool EmitLabelComments { get; set; } = true;
+        public bool EnableParallelLowering { get; set; } = true;
         public TriggerMode DefaultTriggerMode { get; set; } = TriggerMode.Rising;
         public ushort DefaultDebounceMs { get; set; } = 20;
         public byte MaxTransitionsPerCycle { get; set; } = 1;

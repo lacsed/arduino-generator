@@ -5,6 +5,18 @@ using UltraDES;
 
 namespace PFC_Final
 {
+    internal sealed class IntSequenceComparer : IEqualityComparer<int[]>
+    {
+        public static readonly IntSequenceComparer Instance = new();
+        public bool Equals(int[] x, int[] y) => x.AsSpan().SequenceEqual(y);
+        public int GetHashCode(int[] values)
+        {
+            var hash = new HashCode();
+            foreach (int value in values) hash.Add(value);
+            return hash.ToHashCode();
+        }
+    }
+
     // Lower each machine once, before emitting any source. The runtime selects
     // a single offset width based on the largest transition count in the model.
     internal sealed class MachineTables
@@ -17,10 +29,14 @@ namespace PFC_Final
         public int[] Offsets { get; private set; }
         public readonly List<int> Events = new List<int>();
         public readonly List<int> Targets = new List<int>();
+        public int[] Alphabet { get; private set; }
+        public TableCompressionMode Compression { get; private set; }
+        public int[] RowIndex { get; private set; }
+        public List<int> UniqueRows { get; private set; }
 
         public MachineTables(DeterministicFiniteAutomaton machine, string id)
         {
-            Machine = machine;
+            Machine = machine ?? throw new ArgumentException($"Missing automaton: {id}.");
             Id = id;
             ulong size = machine.Size;
             if (size is 0 or > ushort.MaxValue)
@@ -28,8 +44,9 @@ namespace PFC_Final
             StateCount = (int)size;
         }
 
-        public void Build(Dictionary<AbstractEvent, int> eventIds)
+        public void Build(Dictionary<AbstractEvent, int> eventIds, TableCompressionMode mode, int maskWidth, int stateWidth)
         {
+            Alphabet = Machine.Events.Select(e => eventIds[e]).ToArray();
             States = Machine.States.Take(StateCount + 1).ToArray();
             if (States.Length != StateCount)
                 throw new InvalidOperationException($"{Id} ('{Machine.Name}') state enumeration disagrees with Size ({StateCount}).");
@@ -63,6 +80,43 @@ namespace PFC_Final
                 }
                 Offsets[i + 1] = Events.Count;
             }
+            SelectCompression(mode, maskWidth, stateWidth);
+        }
+
+        private void SelectCompression(TableCompressionMode mode, int maskWidth, int stateWidth)
+        {
+            long denseBytes = (long)StateCount * maskWidth;
+            if (mode == TableCompressionMode.Auto && (Events.Count <= 8 * StateCount || denseBytes > 32))
+                mode = TableCompressionMode.CsrDerived;
+            Compression = mode;
+            if (mode is TableCompressionMode.CsrDerived or TableCompressionMode.None) return;
+
+            // Sorted CSR event slices identify equal masks without allocating dense rows.
+            var seen = new Dictionary<int[], int>(IntSequenceComparer.Instance);
+            var unique = new List<int>();
+            var indices = new int[StateCount];
+            for (int state = 0; state < StateCount; state++)
+            {
+                int start = Offsets[state];
+                var row = new int[Offsets[state + 1] - start];
+                Events.CopyTo(start, row, 0, row.Length);
+                if (!seen.TryGetValue(row, out int index))
+                {
+                    index = unique.Count;
+                    seen.Add(row, index);
+                    unique.Add(state);
+                }
+                indices[state] = index;
+            }
+
+            if (mode == TableCompressionMode.Auto && unique.Count * (long)maskWidth + StateCount * stateWidth >= denseBytes)
+            {
+                Compression = TableCompressionMode.None;
+                return;
+            }
+            Compression = TableCompressionMode.DeduplicatedMasks;
+            UniqueRows = unique;
+            RowIndex = indices;
         }
     }
 }

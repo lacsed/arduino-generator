@@ -22,25 +22,48 @@ namespace PFC_Final
         };
 
         public static void ConvertDEStoINO(List<DeterministicFiniteAutomaton> plantList,
-            List<DeterministicFiniteAutomaton> supervisorList)
-        {
+            List<DeterministicFiniteAutomaton> supervisorList) =>
             ConvertDEStoINO(plantList, supervisorList, new GeneratorOptions());
-        }
 
         public static void ConvertDEStoINO(List<DeterministicFiniteAutomaton> plantList,
             List<DeterministicFiniteAutomaton> supervisorList, GeneratorOptions options)
         {
-            if (plantList == null) throw new ArgumentNullException(nameof(plantList));
-            if (supervisorList == null) throw new ArgumentNullException(nameof(supervisorList));
-            if (options == null) throw new ArgumentNullException(nameof(options));
-            if (options.EventQueueCapacity is 0 or ushort.MaxValue)
-                throw new ArgumentOutOfRangeException(nameof(options.EventQueueCapacity), "Queue capacity must be between 1 and 65534.");
-            if (options.Esp32TaskCore > 1) throw new ArgumentOutOfRangeException(nameof(options.Esp32TaskCore));
-            if (!Enum.IsDefined(typeof(TargetBoard), options.Target) ||
-                !Enum.IsDefined(typeof(TriggerMode), options.DefaultTriggerMode) ||
-                !Enum.IsDefined(typeof(PriorityPolicy), options.ControllablePriorityPolicy))
-                throw new ArgumentException("Invalid board, trigger mode or priority policy.", nameof(options));
+            ArgumentNullException.ThrowIfNull(options);
+            Generate(plantList, supervisorList, options, legacyDense: options.ExplicitCompression == null);
+        }
 
+        /// <summary>Lower and check the model without reading templates or writing files.</summary>
+        public static GenerationReport Analyze(List<DeterministicFiniteAutomaton> plantList,
+            List<DeterministicFiniteAutomaton> supervisorList, GeneratorOptions options = null)
+        {
+            options ??= new GeneratorOptions();
+            try
+            {
+                return new LoweredModel(plantList, supervisorList, options, false).Report;
+            }
+            catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or KeyNotFoundException)
+            {
+                return new GenerationReport
+                {
+                    PlantCount = plantList?.Count ?? 0,
+                    SupervisorCount = supervisorList?.Count ?? 0,
+                    Memory = MemoryEstimator.Budget(options.Target),
+                    Diagnostics = { new GenerationDiagnostic { Severity = DiagnosticSeverity.Error, Code = "MODEL001", Message = ex.Message } }
+                };
+            }
+        }
+
+        /// <summary>Publish a sketch and return its analysis. Behavioral violations and estimated
+        /// budget overruns are reported; structural errors and hard capacity limits throw.</summary>
+        public static GenerationResult Generate(List<DeterministicFiniteAutomaton> plantList,
+            List<DeterministicFiniteAutomaton> supervisorList, GeneratorOptions options = null) =>
+            Generate(plantList, supervisorList, options ?? new GeneratorOptions(), legacyDense: false);
+
+        private static GenerationResult Generate(List<DeterministicFiniteAutomaton> plantList,
+            List<DeterministicFiniteAutomaton> supervisorList, GeneratorOptions options, bool legacyDense)
+        {
+            var lowered = new LoweredModel(plantList, supervisorList, options, legacyDense);
+            lowered.CheckCapacity();
             var templates = options.TemplatesDirectory;
             if (!string.IsNullOrWhiteSpace(templates) && !Directory.Exists(templates))
                 throw new DirectoryNotFoundException($"Template directory not found: {templates}");
@@ -49,7 +72,6 @@ namespace PFC_Final
             var sketchName = GetSketchName(output, options.SketchName);
             var ini = Path.Combine(output, "platformio.ini");
             bool writeIni = options.GeneratePlatformIoIni && (options.OverwriteUserFiles || !File.Exists(ini));
-            var model = new ModelWriter(plantList, supervisorList, options);
             using var project = new SketchOutput(output);
             using (var reader = new StreamReader(OpenTemplate("mainDefault.ino")))
                 project.Write(sketchName + ".ino", RenderSketch(reader.ReadToEnd()));
@@ -57,12 +79,15 @@ namespace PFC_Final
                 CopyTemplate(file, file);
             if (writeIni) CopyTemplate("platformio.ini.template", "platformio.ini");
 
+            ModelWriter model;
+            using (var source = new StreamWriter(project.Create("ScGeneratedModel.cpp")))
+                model = new ModelWriter(lowered, source);
             project.Write("ScGeneratedConfig.h", model.Config.ToString());
             project.Write("ScGeneratedModel.h", model.Header.ToString());
-            project.Write("ScGeneratedModel.cpp", model.Source.ToString());
             WriteHooks("UserHooks.h", model.HooksHeader);
             WriteHooks("UserHooks.cpp", model.HooksSource);
             project.Publish();
+            return new GenerationResult { Report = lowered.Report, OutputDirectory = output, WrittenFiles = project.WrittenFiles };
 
             Stream OpenTemplate(string fileName)
             {
@@ -155,34 +180,25 @@ namespace PFC_Final
         {
             public readonly StringBuilder Config = new StringBuilder();
             public readonly StringBuilder Header = new StringBuilder();
-            public readonly StringBuilder Source = new StringBuilder();
+            private readonly StreamWriter source;
+            private static readonly string[] HexBytes = Enumerable.Range(0, 256)
+                .Select(b => "0x" + b.ToString("X2", CultureInfo.InvariantCulture)).ToArray();
             public readonly StringBuilder HooksHeader = new StringBuilder();
             public readonly StringBuilder HooksSource = new StringBuilder();
 
             private readonly GeneratorOptions options;
             private readonly AbstractEvent[] events;
-            private readonly Dictionary<AbstractEvent, int> eventIds = new Dictionary<AbstractEvent, int>();
+            private readonly LoweredModel model;
             private readonly string[] names;
-            private readonly int sizeVector;
-            private readonly int maxStates;
-            private readonly int maxTransitions;
 
-            public ModelWriter(List<DeterministicFiniteAutomaton> plants,
-                List<DeterministicFiniteAutomaton> supervisors, GeneratorOptions options)
+            public ModelWriter(LoweredModel model, StreamWriter source)
             {
-                this.options = options;
-                var plantTables = plants.Select((m, i) => new MachineTables(m, $"plant_{i}")).ToArray();
-                var supervisorTables = supervisors.Select((m, i) => new MachineTables(m, $"supervisor_{i}")).ToArray();
-                var machines = plantTables.Concat(supervisorTables).ToArray();
-                maxStates = machines.Select(m => m.StateCount).DefaultIfEmpty(1).Max();
-                var labels = new Dictionary<string, int>(StringComparer.Ordinal);
-                events = CollectEvents(machines, plants.Count, labels);
+                this.model = model;
+                this.source = source;
+                options = model.Options;
+                events = model.Events;
+                names = new string[events.Length];
                 int numEvents = events.Length;
-                sizeVector = numEvents == 0 ? 1 : (numEvents + 7) / 8;
-                var priorities = ResolvePriorities(labels);
-                maxTransitions = BuildTables(machines);
-
-                names = new string[numEvents];
                 var used = new HashSet<string>(StringComparer.Ordinal);
                 var nextSuffix = new Dictionary<string, int>(StringComparer.Ordinal);
                 Header.AppendLine("#pragma once");
@@ -208,10 +224,10 @@ namespace PFC_Final
                 Header.AppendLine("void scModelPollInputs(uint32_t nowMs);");
                 Header.AppendLine("const char* scEventName(ScEventId eventId);");
 
-                Source.AppendLine("#include \"ScGeneratedModel.h\"");
-                Source.AppendLine("#include \"EdgeDetector.h\"");
-                Source.AppendLine("#include \"ScTelemetry.h\"");
-                Source.AppendLine("#include \"UserHooks.h\"");
+                source.WriteLine("#include \"ScGeneratedModel.h\"");
+                source.WriteLine("#include \"EdgeDetector.h\"");
+                source.WriteLine("#include \"ScTelemetry.h\"");
+                source.WriteLine("#include \"UserHooks.h\"");
                 HooksHeader.AppendLine("#pragma once");
                 HooksHeader.AppendLine("#include \"ScGeneratedModel.h\"");
                 HooksSource.AppendLine("#include \"UserHooks.h\"");
@@ -220,105 +236,26 @@ namespace PFC_Final
                 Hook("void scUserOnSafeOutputs()", "// Set actuators to their safe states on a supervisor fault.");
                 Hook("void scPollInputs(ScEngine& engine, uint32_t nowMs)", "(void)engine; (void)nowMs; // Request controllable events here.");
 
-                WriteGroup(plantTables, "plant");
-                WriteGroup(supervisorTables, "supervisor");
-                WriteEngine(plants.Count, supervisors.Count, priorities);
+                WriteGroup(model.PlantTables, "plant");
+                WriteGroup(model.SupervisorTables, "supervisor");
+                WriteEngine(model.PlantTables.Length, model.SupervisorTables.Length, model.Priorities);
                 WriteInputs();
                 WriteConfig();
-            }
-
-            private AbstractEvent[] CollectEvents(MachineTables[] machines, int plantCount,
-                Dictionary<string, int> labels)
-            {
-                var catalog = new List<AbstractEvent>();
-                // Plants are first, so a new ID in the supervisor group is necessarily supervisor-only.
-                for (int i = 0; i < machines.Length; i++)
-                {
-                    foreach (var ev in machines[i].Machine.Events)
-                    {
-                        string label = ev.ToString();
-                        if (labels.TryGetValue(label, out int existing) && catalog[existing].IsControllable != ev.IsControllable)
-                            throw new InvalidOperationException($"Event '{label}' has conflicting controllability: declared both controllable and uncontrollable.");
-                        if (!eventIds.TryAdd(ev, catalog.Count)) continue;
-                        if (i >= plantCount && !options.AllowSupervisorOnlyEvents)
-                            throw new InvalidOperationException($"Supervisor-only event '{label}' in {machines[i].Id} is absent from all plants. Set AllowSupervisorOnlyEvents to true to permit it.");
-                        if (catalog.Count == ushort.MaxValue)
-                            throw new ArgumentException("Too many events for ScEventId (maximum 65535).");
-                        labels.TryAdd(label, catalog.Count);
-                        catalog.Add(ev);
-                    }
-                }
-                return catalog.ToArray();
-            }
-
-            private int[] ResolvePriorities(Dictionary<string, int> labels)
-            {
-                if (options.ControllablePriorityPolicy == PriorityPolicy.RoundRobin) return Array.Empty<int>();
-                var priorities = new List<int>();
-                foreach (string label in options.ControllablePriorityOrder.Distinct(StringComparer.Ordinal))
-                {
-                    if (label == null || !labels.TryGetValue(label, out int id) || !events[id].IsControllable)
-                        throw new ArgumentException("Unknown controllable event in priority order: " + label);
-                    priorities.Add(id);
-                }
-                return priorities.ToArray();
-            }
-
-            private int BuildTables(MachineTables[] machines)
-            {
-                bool avr = options.Target == TargetBoard.ArduinoAvr;
-                int eventWidth = events.Length <= byte.MaxValue ? 1 : 2;
-                int stateWidth = maxStates <= byte.MaxValue ? 1 : 2;
-                // Reserve at most 1 KiB of a classic Uno's 2 KiB SRAM for the ring, including its spare slot.
-                if (avr && (options.EventQueueCapacity + 1L) * eventWidth > 1024)
-                    throw new ArgumentOutOfRangeException(nameof(options.EventQueueCapacity),
-                        $"AVR queue capacity cannot exceed {1024 / eventWidth - 1} with {eventWidth}-byte event IDs.");
-
-                checked
-                {
-                    long bytes = 2L * sizeVector; // Controllable and uncontrollable masks.
-                    foreach (var machine in machines)
-                    {
-                        long maskBytes = (long)machine.StateCount * sizeVector;
-                        if (avr && maskBytes > ushort.MaxValue)
-                            throw new InvalidOperationException($"AVR {machine.Id}_enabledByState needs {maskBytes} bytes; the 16-bit limit is 65535 bytes.");
-                        bytes += sizeVector + maskBytes; // Alphabet and enabled rows.
-                    }
-                    CheckFootprint(bytes);
-                    int largest = 0;
-                    long offsetCount = 0;
-                    foreach (var machine in machines)
-                    {
-                        machine.Build(eventIds);
-                        largest = Math.Max(largest, machine.Events.Count);
-                        offsetCount += machine.StateCount + 1L;
-                        // Empty CSR arrays still have one dummy event and target.
-                        bytes += Math.Max(1L, machine.Events.Count) * (eventWidth + stateWidth);
-                        CheckFootprint(bytes + offsetCount * (largest <= byte.MaxValue ? 1 : 2));
-                    }
-                    return largest;
-                }
-
-                void CheckFootprint(long bytes)
-                {
-                    if (avr && bytes > ushort.MaxValue)
-                        throw new InvalidOperationException($"AVR near-PROGMEM tables need at least {bytes} bytes; the 16-bit limit is 65535 bytes.");
-                }
             }
 
             private void WriteConfig()
             {
                 Config.AppendLine("#pragma once");
                 Config.AppendLine($"#define SC_NUM_EVENTS {events.Length}U");
-                Config.AppendLine($"#define SC_MAX_STATES {maxStates}U");
-                Config.AppendLine($"#define SC_MAX_TRANSITIONS {maxTransitions}U");
+                Config.AppendLine($"#define SC_MAX_STATES {model.MaxStates}U");
+                Config.AppendLine($"#define SC_MAX_TRANSITIONS {model.MaxTransitions}U");
                 Config.AppendLine($"#define SC_EVENT_QUEUE_CAPACITY {options.EventQueueCapacity}U");
                 Config.AppendLine($"#define SC_MAX_TRANSITIONS_PER_CYCLE {options.MaxTransitionsPerCycle}U");
                 Config.AppendLine($"#define SC_DEFAULT_DEBOUNCE_MS {options.DefaultDebounceMs}U");
                 var target = options.Target switch
                 {
                     TargetBoard.Auto => null,
-                    TargetBoard.ArduinoAvr => "SC_TARGET_AVR",
+                    TargetBoard.ArduinoAvr or TargetBoard.ArduinoUno or TargetBoard.ArduinoMega2560 => "SC_TARGET_AVR",
                     TargetBoard.Esp8266 => "SC_TARGET_ESP8266",
                     TargetBoard.Esp32 => "SC_TARGET_ESP32",
                     TargetBoard.Esp32S2 => "SC_TARGET_ESP32_S2",
@@ -346,121 +283,166 @@ namespace PFC_Final
                 HooksSource.AppendLine().AppendLine(signature + " {").AppendLine("    " + body).AppendLine("}");
             }
 
-            private string Mask(IEnumerable<AbstractEvent> enabled) => Mask(enabled.Select(e => eventIds[e]));
-
-            private string Mask(IEnumerable<int> enabled)
+            private void WriteMask(string name, IEnumerable<int> enabled)
             {
-                var bytes = new byte[sizeVector];
-                foreach (int i in enabled)
-                    bytes[i / 8] |= (byte)(1 << (i % 8));
-                return string.Join(", ", bytes.Select(b => "0x" + b.ToString("X2", CultureInfo.InvariantCulture)));
+                var bytes = new byte[model.MaskWidth];
+                foreach (int i in enabled) bytes[i / 8] |= (byte)(1 << (i % 8));
+                source.Write($"static const uint8_t {name}[SC_EVENT_BYTES] SC_PROGMEM = {{ ");
+                WriteBytes(bytes);
+                source.WriteLine(" };");
+            }
+
+            private void WriteBytes(byte[] bytes)
+            {
+                for (int i = 0; i < bytes.Length; i++)
+                {
+                    if (i > 0) source.Write(", ");
+                    source.Write(HexBytes[bytes[i]]);
+                }
             }
 
             private void WriteGroup(MachineTables[] machines, string role)
             {
                 if (machines.Length == 0) return;
                 foreach (var machine in machines) WriteMachine(machine, role == "plant");
-                Source.AppendLine($"static ScAutomaton {role}s[] = {{");
+                source.WriteLine($"static ScAutomaton {role}s[] = {{");
                 foreach (var machine in machines)
-                    Source.AppendLine($"    ScAutomaton(&{machine.Id}_desc),");
-                Source.AppendLine("};");
+                    source.WriteLine($"    ScAutomaton(&{machine.Id}_desc),");
+                source.WriteLine("};");
             }
 
             private void WriteMachine(MachineTables table, bool isPlant)
             {
                 string id = table.Id;
-                long maskBytes = checked((long)table.StateCount * sizeVector);
-                Source.AppendLine();
-                Source.AppendLine($"static const uint8_t {id}_alphabetMask[SC_EVENT_BYTES] SC_PROGMEM = {{ {Mask(table.Machine.Events)} }};");
-                Source.AppendLine($"static const uint8_t {id}_enabledByState[{maskBytes}UL] SC_PROGMEM = {{");
-                for (int i = 0; i < table.StateCount; i++)
+                source.WriteLine();
+                WriteMask(id + "_alphabetMask", table.Alphabet);
+                string enabled = "nullptr", rowIndex = "nullptr";
+                if (table.Compression != TableCompressionMode.CsrDerived)
                 {
-                    int start = table.Offsets[i];
-                    var row = table.Events.Skip(start).Take(table.Offsets[i + 1] - start);
-                    Source.AppendLine($"    {Mask(row)}, // {i}: \"{EscapeLabel(table.States[i].ToString())}\"");
+                    enabled = id + (model.LegacyDense ? "_enabledByState" : "_enabled");
+                    int count = table.UniqueRows?.Count ?? table.StateCount;
+                    source.WriteLine($"static const uint8_t {enabled}[{(long)count * model.MaskWidth}UL] SC_PROGMEM = {{");
+                    var bytes = new byte[model.MaskWidth];
+                    for (int row = 0; row < count; row++)
+                    {
+                        int state = table.UniqueRows?[row] ?? row;
+                        Array.Clear(bytes);
+                        for (int j = table.Offsets[state]; j < table.Offsets[state + 1]; j++)
+                        {
+                            int ev = table.Events[j];
+                            bytes[ev / 8] |= (byte)(1 << (ev % 8));
+                        }
+                        source.Write("    ");
+                        WriteBytes(bytes);
+                        source.WriteLine(",");
+                    }
+                    source.WriteLine("};");
+                    if (table.RowIndex != null)
+                    {
+                        rowIndex = id + "_enabledRowIndex";
+                        WriteTable("ScStateId", rowIndex, table.RowIndex);
+                    }
                 }
-                Source.AppendLine("};");
-                WriteCsrTable("ScTransitionOffset", $"{id}_csrOffsets", table.Offsets);
-                WriteCsrTable("ScEventId", $"{id}_csrEvents", table.Events);
-                WriteCsrTable("ScStateId", $"{id}_csrTargets", table.Targets);
+                if (options.EmitLabelComments)
+                {
+                    for (int i = 0; i < table.StateCount; i++)
+                        source.WriteLine($"// {i}: \"{EscapeLabel(table.States[i].ToString())}\"");
+                    HooksSource.AppendLine().AppendLine($"// {id}: \"{EscapeLabel(table.Machine.Name)}\"");
+                }
+                WriteTable("ScTransitionOffset", $"{id}_csrOffsets", table.Offsets);
+                WriteTable("ScEventId", $"{id}_csrEvents", table.Events);
+                WriteTable("ScStateId", $"{id}_csrTargets", table.Targets);
                 string loop = isPlant ? $"userOnLoop_{id}" : "nullptr";
-                Source.AppendLine($"static const ScAutomatonDesc {id}_desc = {{");
-                Source.AppendLine($"    {table.StateCount}, {table.InitialState}, {id}_alphabetMask, {id}_enabledByState,");
-                Source.AppendLine($"    nullptr, userOnEnter_{id}, userOnExit_{id}, {loop},");
-                Source.AppendLine($"    {id}_csrOffsets, {id}_csrEvents, {id}_csrTargets");
-                Source.AppendLine("};");
-                HooksSource.AppendLine().AppendLine($"// {id}: \"{EscapeLabel(table.Machine.Name)}\"");
+                source.WriteLine($"static const ScAutomatonDesc {id}_desc = {{");
+                source.WriteLine($"    {table.StateCount}, {table.InitialState}, {id}_alphabetMask, {enabled},");
+                source.WriteLine($"    nullptr, userOnEnter_{id}, userOnExit_{id}, {loop},");
+                source.WriteLine($"    {id}_csrOffsets, {id}_csrEvents, {id}_csrTargets, {rowIndex}");
+                source.WriteLine("};");
                 Hook($"void userOnEnter_{id}(ScStateId state)", "(void)state;");
                 Hook($"void userOnExit_{id}(ScStateId state)", "(void)state;");
                 if (isPlant) Hook($"void userOnLoop_{id}(ScStateId state)", "(void)state;");
             }
 
-            private void WriteCsrTable(string type, string name, IReadOnlyList<int> entries)
+            private void WriteTable(string type, string name, IReadOnlyList<int> entries)
             {
-                // C++ arrays need at least one element even when all rows are empty.
-                var values = entries.Count == 0 ? "0" : string.Join(", ", entries);
-                Source.AppendLine($"static const {type} {name}[{Math.Max(1, entries.Count)}] SC_PROGMEM = {{ {values} }};");
+                source.Write($"static const {type} {name}[{Math.Max(1, entries.Count)}] SC_PROGMEM = {{ ");
+                // Empty CSR arrays need one dummy element outside the offset range.
+                if (entries.Count == 0) source.Write('0');
+                for (int i = 0; i < entries.Count; i++)
+                {
+                    if (i > 0) source.Write(", ");
+                    source.Write(entries[i]);
+                }
+                source.WriteLine(" };");
             }
 
             private void WriteEngine(int plantCount, int supervisorCount, int[] priorities)
             {
-                Source.AppendLine();
-                Source.AppendLine("static const uint8_t controllableMaskBytes[SC_EVENT_BYTES] SC_PROGMEM = { " + Mask(events.Where(e => e.IsControllable)) + " };");
-                Source.AppendLine("static const uint8_t uncontrollableMaskBytes[SC_EVENT_BYTES] SC_PROGMEM = { " + Mask(events.Where(e => !e.IsControllable)) + " };");
-                Source.AppendLine("static ScEventMask makeMaskFromProgmem(const uint8_t* p) {");
-                Source.AppendLine("    ScEventMask m;");
-                Source.AppendLine("    scMaskFromProgmem(m, p);");
-                Source.AppendLine("    return m;");
-                Source.AppendLine("}");
-                Source.AppendLine("static const ScEventMask controllableMask = makeMaskFromProgmem(controllableMaskBytes);");
-                Source.AppendLine("static const ScEventMask uncontrollableMask = makeMaskFromProgmem(uncontrollableMaskBytes);");
+                source.WriteLine();
+                WriteMask("controllableMaskBytes", Enumerable.Range(0, events.Length).Where(i => events[i].IsControllable));
+                WriteMask("uncontrollableMaskBytes", Enumerable.Range(0, events.Length).Where(i => !events[i].IsControllable));
+                source.WriteLine("static ScEventMask makeMaskFromProgmem(const uint8_t* p) {");
+                source.WriteLine("    ScEventMask m;");
+                source.WriteLine("    scMaskFromProgmem(m, p);");
+                source.WriteLine("    return m;");
+                source.WriteLine("}");
+                source.WriteLine("static const ScEventMask controllableMask = makeMaskFromProgmem(controllableMaskBytes);");
+                source.WriteLine("static const ScEventMask uncontrollableMask = makeMaskFromProgmem(uncontrollableMaskBytes);");
                 if (priorities.Length > 0)
-                    Source.AppendLine("static const ScEventId controllablePriorityOrder[] = { " +
-                        string.Join(", ", priorities.Select(i => "EVENT_" + names[i])) + " };");
-                Source.AppendLine("static const ScEngineConfig engineConfig = {");
-                Source.AppendLine($"    ScPriorityPolicy::{options.ControllablePriorityPolicy}, SC_MAX_TRANSITIONS_PER_CYCLE,");
-                Source.AppendLine($"    {(priorities.Length == 0 ? "nullptr" : "controllablePriorityOrder")}, {priorities.Length},");
-                Source.AppendLine("#if defined(SC_ENABLE_TELEMETRY) || defined(SC_ENABLE_TELEMETRY_SERIAL) || defined(SC_ENABLE_TELEMETRY_MQTT) || defined(SC_ENABLE_TELEMETRY_BLE) || defined(SC_ENABLE_TELEMETRY_ESPNOW)");
-                Source.AppendLine("    ScTelemetry::onEvent,");
-                Source.AppendLine("#else");
-                Source.AppendLine("    nullptr,");
-                Source.AppendLine("#endif");
-                Source.AppendLine("    scUserOnSafeOutputs");
-                Source.AppendLine("};");
-                Source.AppendLine($"ScEngine scEngine({(plantCount == 0 ? "nullptr" : "plants")}, {plantCount},");
-                Source.AppendLine($"    {(supervisorCount == 0 ? "nullptr" : "supervisors")}, {supervisorCount}, controllableMask, uncontrollableMask, engineConfig);");
+                {
+                    source.Write("static const ScEventId controllablePriorityOrder[] = { ");
+                    for (int i = 0; i < priorities.Length; i++)
+                    {
+                        if (i > 0) source.Write(", ");
+                        source.Write("EVENT_");
+                        source.Write(names[priorities[i]]);
+                    }
+                    source.WriteLine(" };");
+                }
+                source.WriteLine("static const ScEngineConfig engineConfig = {");
+                source.WriteLine($"    ScPriorityPolicy::{options.ControllablePriorityPolicy}, SC_MAX_TRANSITIONS_PER_CYCLE,");
+                source.WriteLine($"    {(priorities.Length == 0 ? "nullptr" : "controllablePriorityOrder")}, {priorities.Length},");
+                source.WriteLine("#if defined(SC_ENABLE_TELEMETRY) || defined(SC_ENABLE_TELEMETRY_SERIAL) || defined(SC_ENABLE_TELEMETRY_MQTT) || defined(SC_ENABLE_TELEMETRY_BLE) || defined(SC_ENABLE_TELEMETRY_ESPNOW)");
+                source.WriteLine("    ScTelemetry::onEvent,");
+                source.WriteLine("#else");
+                source.WriteLine("    nullptr,");
+                source.WriteLine("#endif");
+                source.WriteLine("    scUserOnSafeOutputs");
+                source.WriteLine("};");
+                source.WriteLine($"ScEngine scEngine({(plantCount == 0 ? "nullptr" : "plants")}, {plantCount},");
+                source.WriteLine($"    {(supervisorCount == 0 ? "nullptr" : "supervisors")}, {supervisorCount}, controllableMask, uncontrollableMask, engineConfig);");
             }
 
             private void WriteInputs()
             {
-                var inputs = events.Where(e => !e.IsControllable).Select(e => names[eventIds[e]]).ToArray();
+                var inputs = names.Where((_, i) => !events[i].IsControllable).ToArray();
                 string inactive = options.DefaultTriggerMode == TriggerMode.LevelLow ? "true" : "false";
-                Source.AppendLine();
+                source.WriteLine();
                 foreach (string name in inputs)
                 {
-                    Source.AppendLine($"static ScInputChannel input_{name};");
+                    source.WriteLine($"static ScInputChannel input_{name};");
                     Hook($"bool userRead_{name}()", $"return {inactive}; // Replace with a raw digital level.");
                 }
-                Source.AppendLine("void scModelInit() {");
+                source.WriteLine("void scModelInit() {");
                 foreach (string name in inputs)
-                    Source.AppendLine($"    scInputInit(input_{name}, ScTriggerMode::{options.DefaultTriggerMode}, SC_DEFAULT_DEBOUNCE_MS, userRead_{name}());");
-                Source.AppendLine("    scEngine.reset();");
-                Source.AppendLine("}");
-                Source.AppendLine("void scModelPollInputs(uint32_t nowMs) {");
+                    source.WriteLine($"    scInputInit(input_{name}, ScTriggerMode::{options.DefaultTriggerMode}, SC_DEFAULT_DEBOUNCE_MS, userRead_{name}());");
+                source.WriteLine("    scEngine.reset();");
+                source.WriteLine("}");
+                source.WriteLine("void scModelPollInputs(uint32_t nowMs) {");
                 foreach (string name in inputs)
                 {
-                    Source.AppendLine($"    if (scInputPollEdge(input_{name}, userRead_{name}(), nowMs) && scEngine.enqueueUncontrollable(EVENT_{name}))");
-                    Source.AppendLine($"        scInputAckEdge(input_{name});");
+                    source.WriteLine($"    if (scInputPollEdge(input_{name}, userRead_{name}(), nowMs) && scEngine.enqueueUncontrollable(EVENT_{name}))");
+                    source.WriteLine($"        scInputAckEdge(input_{name});");
                 }
-                Source.AppendLine("    scPollInputs(scEngine, nowMs);");
-                Source.AppendLine("}");
-                Source.AppendLine("const char* scEventName(ScEventId eventId) {");
-                Source.AppendLine("    switch (eventId) {");
+                source.WriteLine("    scPollInputs(scEngine, nowMs);");
+                source.WriteLine("}");
+                source.WriteLine("const char* scEventName(ScEventId eventId) {");
+                source.WriteLine("    switch (eventId) {");
                 for (int i = 0; i < events.Length; i++)
-                    Source.AppendLine($"    case EVENT_{names[i]}: return \"{EscapeLabel(events[i].ToString())}\";");
-                Source.AppendLine("    default: return nullptr;");
-                Source.AppendLine("    }");
-                Source.AppendLine("}");
+                    source.WriteLine($"    case EVENT_{names[i]}: return \"{EscapeLabel(events[i].ToString())}\";");
+                source.WriteLine("    default: return nullptr;");
+                source.WriteLine("    }");
+                source.WriteLine("}");
             }
 
             private static string EscapeLabel(string label)

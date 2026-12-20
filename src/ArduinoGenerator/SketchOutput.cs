@@ -19,8 +19,19 @@ namespace PFC_Final
             Directory.CreateDirectory(staging);
         }
 
-        public Stream Create(string file) => File.Create(Path.Combine(staging, file));
-        public void Write(string file, string content) => File.WriteAllText(Path.Combine(staging, file), content);
+        public List<string> WrittenFiles { get; } = new();
+
+        public Stream Create(string file)
+        {
+            WrittenFiles.Add(Path.Combine(output, file));
+            return File.Create(Path.Combine(staging, file));
+        }
+
+        public void Write(string file, string content)
+        {
+            using var writer = new StreamWriter(Create(file));
+            writer.Write(content);
+        }
 
         public void Publish()
         {
