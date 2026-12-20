@@ -1,36 +1,103 @@
 # UltraDES → Arduino / ESP32
 
-[Português](#português) · [English](#english)
+O ArduinoGenerator converte plantas e supervisores determinísticos do [UltraDES](https://github.com/lacsed/UltraDES) em um projeto C++ para Arduino AVR ou ESP32. A mesma pasta gerada funciona na **Arduino IDE** e no **PlatformIO**.
 
-## Português
+## Gerar o primeiro projeto
 
-O gerador converte plantas e supervisores determinísticos do [UltraDES](https://github.com/lacsed/UltraDES) em um projeto Arduino. O exemplo de [Program.cs](Program.cs) sintetiza o supervisor de duas máquinas com um buffer de uma posição.
+Instale o [SDK do .NET 8](https://dotnet.microsoft.com/download/dotnet/8.0) e execute na raiz do repositório:
 
-### Gerar e compilar
+```bash
+dotnet run --project samples/ArduinoGenerator.Sample -- MinhaFabrica
+```
 
-1. Abra `PFC_Final.sln` no Visual Studio 2019/2022 com o pacote de desenvolvimento do .NET Framework 4.8. Restaure os pacotes NuGet (UltraDES 2.2.3) e compile. Os fontes também são compatíveis com C# 7.3 no .NET 8; o projeto fornecido tem como alvo o .NET Framework 4.8.
-2. Execute `PFC_Final.exe`. O primeiro argumento opcional é a pasta de saída (padrão: `GeneratedSketch` no diretório de trabalho). O gerador procura `ScCore.h` em `TemplatesDirectory` e depois em `templates/` junto ao executável, no diretório de trabalho e até seis níveis acima de ambos.
-3. Adapte `UserHooks.cpp` aos sensores e atuadores. Na pasta gerada, use `pio run -e uno`, `pio run -e megaatmega2560` ou `pio run -e esp32dev`. Na IDE Arduino, use uma pasta chamada `main` para corresponder a `main.ino`.
+O [exemplo](samples/ArduinoGenerator.Sample/Program.cs) sintetiza um supervisor para duas máquinas que compartilham um buffer de uma posição. O argumento após `--` define a pasta de saída. Sem ele, o exemplo usa `GeneratedSketch`.
 
-A chamada de dois argumentos continua válida. Para personalizar a geração, use a sobrecarga com [GeneratorOptions](GeneratorOptions.cs):
+Antes de gravar o firmware, configure os pinos, sensores e atuadores em `MinhaFabrica/UserHooks.cpp`. Os hooks padrão não acionam o hardware.
+
+### Arduino IDE
+
+1. Instale o pacote da placa no Gerenciador de Placas: **Arduino AVR Boards** para Uno ou Mega 2560, ou **esp32** da Espressif para ESP32.
+2. Abra `MinhaFabrica/MinhaFabrica.ino` diretamente. A IDE exige o padrão `<Folder>/<Folder>.ino`. Use um nome de pasta simples, sem espaços ou acentos, e mantenha `SketchName` igual ao nome da pasta ou deixe a opção em branco.
+3. Selecione a placa e a porta. Clique em **Verificar** para compilar e em **Carregar** para gravar.
+
+### PlatformIO
+
+Abra a pasta que contém o `platformio.ini` gerado. O arquivo define `src_dir = .`, portanto não é preciso mover os fontes para uma subpasta `src/`. Com o PlatformIO Core instalado, execute o comando da sua placa:
+
+```bash
+cd MinhaFabrica
+pio run -e uno             # Arduino Uno
+pio run -e megaatmega2560  # Arduino Mega 2560
+pio run -e esp32dev        # ESP32 Dev Module
+```
+
+Para gravar, acrescente `-t upload` ao comando escolhido, por exemplo, `pio run -e uno -t upload`.
+
+## Estrutura da solução
+
+A solução usa projetos no formato SDK do .NET 8 (`net8.0`).
+
+| Caminho | Conteúdo |
+| --- | --- |
+| [ArduinoGenerator.sln](ArduinoGenerator.sln) | Solução para compilar os projetos .NET e executar os testes incluídos nela. |
+| [src/ArduinoGenerator/](src/ArduinoGenerator/) | Biblioteca pronta para empacotamento NuGet como `UltraDES.ArduinoGenerator`, com os templates C++ incorporados ao assembly. |
+| [samples/ArduinoGenerator.Sample/](samples/ArduinoGenerator.Sample/) | Aplicação de console que gera o projeto de exemplo. |
+| [tests/ArduinoGenerator.Tests/](tests/ArduinoGenerator.Tests/) | Testes xUnit do gerador, incluindo a compilação e a execução dos sketches com mocks de AVR e ESP32. |
+| [tests/cpp/](tests/cpp/) | Testes nativos do motor no computador (host) e testes com mocks de AVR e ESP32. |
+| [templates/](templates/) | Fontes do motor C++, sketch base e configuração do PlatformIO incorporados à biblioteca durante a compilação. |
+
+## API C#
+
+O namespace continua sendo `PFC_Final`. As duas sobrecargas recebem `plants` e `supervisors` como listas de `UltraDES.DeterministicFiniteAutomaton`. A chamada original usa os valores padrão:
 
 ```csharp
-// PFC_Final, System.Collections.Generic; planta e supervisor são listas de AFDs.
+INOGenerator.ConvertDEStoINO(plants, supervisors);
+```
+
+Para personalizar a geração, passe um terceiro argumento. Neste exemplo, se as duas solicitações estiverem habilitadas, o motor prioriza `a2`:
+
+```csharp
+using System.Collections.Generic;
+using PFC_Final;
+
+// plants e supervisors já contêm os autômatos do modelo.
 var options = new GeneratorOptions
 {
-    OutputDirectory = "GeneratedSketch",
+    OutputDirectory = "MinhaFabrica",
     Target = TargetBoard.Auto,
-    DefaultTriggerMode = TriggerMode.Rising,
-    DefaultDebounceMs = 20,
-    EventQueueCapacity = 16,
-    MaxTransitionsPerCycle = 1,
     ControllablePriorityPolicy = PriorityPolicy.DeterministicPriority,
     ControllablePriorityOrder = new List<string> { "a2", "a1" }
 };
-INOGenerator.ConvertDEStoINO(planta, supervisor, options);
+
+INOGenerator.ConvertDEStoINO(plants, supervisors, options);
 ```
 
-### Código do usuário e regeneração
+### Referência de [GeneratorOptions](src/ArduinoGenerator/GeneratorOptions.cs)
+
+| Propriedade | Padrão | Efeito |
+| --- | --- | --- |
+| `OutputDirectory` | `"GeneratedSketch"` | Pasta de saída. Caminhos relativos partem do diretório de trabalho. |
+| `SketchName` | Nome da pasta | Nome do sketch, com ou sem `.ino`. O gerador normaliza o nome para um identificador C++. |
+| `TemplateDirectory` / `TemplatesDirectory` | `null` | Dois nomes para a mesma opção. Se informada, a pasta substitui os templates incorporados e deve conter todos os arquivos necessários. |
+| `Target` | `Auto` | Detecta a plataforma na compilação do firmware. Para fixá-la, escolha `ArduinoAvr` ou `Esp32`. |
+| `DefaultTriggerMode` | `Rising` | `Rising` e `Falling` detectam bordas de subida e descida. `LevelHigh` e `LevelLow` repetem o evento a cada leitura no nível ativo. |
+| `DefaultDebounceMs` | `20` | Tempo de estabilização da entrada, em milissegundos. |
+| `MaxTransitionsPerCycle` | `1` | Limite de transições por ciclo do motor. Com `0`, o limite é 255. |
+| `EventQueueCapacity` | `16` | Capacidade da fila FIFO de eventos não controláveis. Mínimo: 1. |
+| `ControllablePriorityPolicy` | `RoundRobin` | Alterna a prioridade após cada seleção. `DeterministicPriority` usa uma ordem fixa. |
+| `ControllablePriorityOrder` | Lista vazia | Nomes originais dos eventos controláveis, em ordem de preferência, com distinção entre maiúsculas e minúsculas. Os demais seguem por ID crescente. |
+| `OverwriteUserFiles` | `false` | Se ativada, substitui os hooks e, se a geração do INI estiver habilitada, o `platformio.ini`. |
+| `GeneratePlatformIoIni` | `true` | Gera `platformio.ini`. Desativar a opção não remove um arquivo existente. |
+| `EnableEsp32FreeRtos` | `false` | Executa o motor em uma tarefa do FreeRTOS no ESP32. Veja a configuração de `esp32dev` abaixo. |
+| `Esp32TaskCore` | `1` | Núcleo da tarefa (0 ou 1). Use 0 em chips de núcleo único. |
+| `EnableEsp32Watchdog` | `true` | Solicita o watchdog para a tarefa do motor no ESP32. |
+| `EnableEsp32LightSleep` | `false` | Permite sono leve (light sleep) durante a ociosidade no ESP32. |
+| `EnableSerialTelemetry` | `false` | Telemetria serial a 115200 baud (`ScSerialTransport`). |
+| `EnableMqttTelemetry` | `false` | Telemetria por MQTT (`ScMqttTransport`). |
+| `EnableBleTelemetry` | `false` | Telemetria por BLE (`ScBleTransport`). |
+| `EnableEspNowTelemetry` | `false` | Telemetria por ESP-NOW (`ScEspNowTransport`). |
+
+## Código do usuário e regeneração
 
 **Edite `UserHooks.h` e `UserHooks.cpp`.** Por padrão, cada arquivo existente é preservado. Compare o novo `UserHooks.h.template` ou `UserHooks.cpp.template` com o seu arquivo e incorpore as mudanças de assinatura antes de recompilar. Revise os índices dos autômatos e estados se mudar o modelo. `platformio.ini` também é preservado; `GeneratePlatformIoIni = false` desativa a cópia. `OverwriteUserFiles = true` substitui os hooks e, se habilitado, o INI. Os demais arquivos gerados são regravados.
 
@@ -38,68 +105,32 @@ INOGenerator.ConvertDEStoINO(planta, supervisor, options);
 - Retorne o nível bruto em `userRead_B1()`, por exemplo `return scHalReadDigital(2);`. Cada evento não controlável tem um canal com debounce. `Rising` e `Falling` detectam bordas; `LevelHigh` e `LevelLow` repetem o evento a cada leitura ativa.
 - Em `scPollInputs`, solicite eventos controláveis com `engine.requestControllable(EVENT_A1);`. A solicitação permanece até a execução ou o cancelamento. Use `userOnEnter_plant_0` e `userOnExit_plant_0` para ações de estado; o motor chama `userOnLoop_*` das plantas a cada ciclo.
 
-### Arquitetura e correções de TCS
+## Motor de controle supervisório
 
 `ScGeneratedConfig.h` dimensiona o motor. `ScGeneratedModel.h/.cpp` exportam `scEngine`, IDs `EVENT_*`, nomes e transições. Cada alfabeto e cada linha de eventos habilitados usa `max(1, ceil(N/8))` bytes, com o evento zero no bit menos significativo. As tabelas usam `SC_PROGMEM` para economizar RAM no AVR. `ScHal.h` separa o hardware de `ScCore`. Use `Auto` para detectar a plataforma na compilação ou selecione `ArduinoAvr` ou `Esp32` para uma placa compatível.
 
 Na composição paralela, só entram eventos presentes em pelo menos uma planta. Todas as plantas que conhecem o evento devem habilitá-lo. Cada supervisor modular restringe apenas o próprio alfabeto. O motor processa ocorrências não controláveis em FIFO, verifica a possibilidade na planta sem veto do supervisor e depois escolhe solicitações controláveis permitidas. O padrão `RoundRobin` continua após o último evento executado. `DeterministicPriority` usa os nomes originais em ordem de preferência e depois IDs crescentes. Monitore `scEngine.queueOverflowCount()` para detectar perdas.
 
-### ESP32, interrupções e telemetria
+## ESP32, interrupções e telemetria
 
 `EnableEsp32FreeRtos` ativa a tarefa do motor (núcleo `Esp32TaskCore = 1`; use 0 em chips de núcleo único). O ambiente `esp32dev` fornecido também define `SC_ENABLE_ESP32_FREERTOS`; remova essa opção do INI para usar apenas o `loop()` quando a opção C# estiver desligada. O watchdog é solicitado por padrão; `EnableEsp32LightSleep` permite sono leve quando ocioso. Na ISR do ESP32 com a tarefa ativa, use `scPushEventFromIsr(EVENT_B1)` de `ScEsp32Runner.h` e verifique o retorno. No AVR use `scEngine.enqueueUncontrollableFromIsr(EVENT_B1)`. Não conte o mesmo sinal por interrupção e leitura periódica.
 
-A telemetria começa desativada. Consulte as [opções de transporte](#telemetry--telemetria). A serial inicia a 115200 baud; para outras redes, configure o cliente e um transporte de vida útil estática em `scUserSetup`. O gerador não cria conexões nem credenciais.
+Para MQTT, BLE ou ESP-NOW, inclua `ScTelemetry.h` em `UserHooks.cpp`. Em `scUserSetup`, configure a conexão e registre um transporte de duração estática com `ScTelemetry::begin(transport, scEventName)`. Apenas um transporte fica ativo por vez. O gerador não cria conexões nem credenciais.
 
-## English
+## Compilação e testes
 
-[Program.cs](Program.cs) synthesizes a supervisor for two machines sharing a one-slot buffer. The generator turns lists of [UltraDES](https://github.com/lacsed/UltraDES) deterministic plants and supervisors into an Arduino project.
+Na raiz do repositório, com o SDK do .NET 8, Bash e `g++` com suporte a C++17, execute os mesmos comandos do [fluxo de CI](.github/workflows/ci.yml):
 
-### Build and generate
-
-1. Open `PFC_Final.sln` in Visual Studio 2019/2022 with the .NET Framework 4.8 Developer Pack, restore NuGet packages (UltraDES 2.2.3), and build. The sources also support C# 7.3 on .NET 8; the included project targets .NET Framework 4.8.
-2. Run `PFC_Final.exe` with an optional output directory as its first argument. The default is `GeneratedSketch` under the working directory. The generator looks for `ScCore.h` in `TemplatesDirectory`, then in `templates/` beside the executable, under the working directory and up to six parents above each.
-3. Wire up `UserHooks.cpp`. In the generated directory run `pio run -e uno`, `pio run -e megaatmega2560` or `pio run -e esp32dev`. For the Arduino IDE, generate into a folder named `main` to match `main.ino`.
-
-`INOGenerator.ConvertDEStoINO(plants, supervisors)` uses the defaults. Pass [GeneratorOptions](GeneratorOptions.cs) as a third argument to customize generation, as in the [example above](#gerar-e-compilar).
-
-### Hooks and regeneration
-
-**Keep your code in `UserHooks.h` and `UserHooks.cpp`.** Each existing file is preserved independently. Merge new signatures from `UserHooks.h.template` and `UserHooks.cpp.template` before rebuilding. Check automaton and state indices after model changes. Existing `platformio.ini` is also preserved; `GeneratePlatformIoIni = false` skips it. `OverwriteUserFiles = true` replaces the hooks and, if enabled, the INI. Other generated sources are refreshed on every run.
-
-- Set up pins in `scUserSetup`. Then `scModelInit()` samples initial levels and resets the engine. The default hooks do not drive hardware.
-- Return a raw level from `userRead_B1()`, e.g. `return scHalReadDigital(2);`. Each uncontrollable event has its own debounce channel. `Rising` (default) and `Falling` trigger on edges; `LevelHigh` and `LevelLow` repeat on every active poll. The default debounce interval is 20 ms.
-- In `scPollInputs`, call `engine.requestControllable(EVENT_A1);` when needed. A request stays pending until fired or cleared. Put state actions in `userOnEnter_plant_0` and `userOnExit_plant_0`. The engine calls plant `userOnLoop_*` hooks each cycle.
-
-### Architecture and supervisory control (TCS)
-
-`ScGeneratedConfig.h` sets the dimensions. `ScGeneratedModel.h/.cpp` expose `scEngine`, `EVENT_*` IDs, names and transitions. Each alphabet and enabled-state row takes `max(1, ceil(N/8))` bytes, with event zero in the least significant bit. `SC_PROGMEM` places these tables in AVR flash. `ScHal.h` isolates hardware from `ScCore`. Use `TargetBoard.Auto` for compile-time detection, or match `ArduinoAvr` or `Esp32` to the build target.
-
-Parallel composition requires at least one plant to know the event and every participating plant to enable it. Each modular supervisor restricts only its own alphabet. The engine processes uncontrollable occurrences FIFO, checking plant feasibility without a supervisor veto, then selects permitted controllable requests. `RoundRobin` resumes after the last selected event. `DeterministicPriority` uses original, case-sensitive event names, then ascending IDs for unlisted events. Defaults: 16 queue slots and one transition per cycle. Check `scEngine.queueOverflowCount()` for losses.
-
-### ESP32 and interrupts
-
-`EnableEsp32FreeRtos` enables the engine task (`Esp32TaskCore = 1`; use 0 on single-core chips). The supplied `esp32dev` environment also defines `SC_ENABLE_ESP32_FREERTOS`. Remove that INI flag to use only `loop()` with the C# option off. `EnableEsp32Watchdog` defaults to true; `EnableEsp32LightSleep` opts into idle light sleep. With the ESP32 task running, include `ScEsp32Runner.h` and check the return of `scPushEventFromIsr(EVENT_B1)` in the ISR. On AVR use `scEngine.enqueueUncontrollableFromIsr(EVENT_B1)`. Avoid polling and interrupting on the same signal.
-
-### Telemetry / Telemetria
-
-All transports are off by default. Serial starts at 115200 baud. For other transports, configure the connection and a persistent adapter in `scUserSetup`. No credentials or network connections are generated.
-
-| GeneratorOptions | C++ | Transport / Transporte |
-| --- | --- | --- |
-| `EnableSerialTelemetry` | `SC_ENABLE_TELEMETRY_SERIAL` | `ScSerialTransport` |
-| `EnableMqttTelemetry` | `SC_ENABLE_TELEMETRY_MQTT` | `ScMqttTransport` |
-| `EnableBleTelemetry` | `SC_ENABLE_TELEMETRY_BLE` | `ScBleTransport` |
-| `EnableEspNowTelemetry` | `SC_ENABLE_TELEMETRY_ESPNOW` | `ScEspNowTransport` |
-
-```cpp
-// UserHooks.cpp: #include "ScTelemetry.h"
-// scUserSetup: one active transport / um transporte ativo
-ScTelemetry::begin(transport, scEventName);
+```bash
+dotnet build ArduinoGenerator.sln --configuration Release
+dotnet test ArduinoGenerator.sln --configuration Release --no-build --verbosity normal
+bash tests/cpp/run_tests.sh
 ```
 
-## License / Licença
+O primeiro comando restaura os pacotes NuGet e compila a solução. O segundo executa os testes xUnit, que usam `g++` com C++17 para compilar e executar os sketches gerados com mocks de AVR e ESP32. O script C++ testa o motor no host com diferentes quantidades de eventos e também usa os mocks das duas placas. Nenhuma etapa exige placas físicas.
+
+O GitHub Actions executa essas etapas em `ubuntu-latest` a cada push em `main` ou `feat/**` e em pull requests.
+
+## Licença
 
 MIT.
-
-
-
