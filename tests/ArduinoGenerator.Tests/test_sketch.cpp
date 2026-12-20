@@ -1,3 +1,4 @@
+// Linked with the generated sketch and the matching Arduino board mocks.
 #include "ScGeneratedModel.h"
 #include <cassert>
 #include <cstring>
