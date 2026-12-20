@@ -14,9 +14,10 @@ namespace PFC_Final
     {
         private static readonly string[] RuntimeFiles =
         {
-            "ScConfig.h", "EventBitset.h", "EventQueue.h", "EdgeDetector.h",
+            "ScConfig.h", "ScPlatform.h", "EventBitset.h", "EventQueue.h", "EdgeDetector.h",
             "Automaton.h", "Automaton.cpp", "ScCore.h", "ScCore.cpp", "ScHal.h",
-            "ScHalAvr.h", "ScHalEsp32.h", "ScEsp32Runner.h", "ScEsp32Runner.cpp",
+            "ScHalAvr.h", "ScHalEsp8266.h", "ScHalEsp32.h", "ScHalArduinoGeneric.h",
+            "ScEsp32Runner.h", "ScEsp32Runner.cpp",
             "ScTelemetry.h", "ScTransport.h"
         };
 
@@ -166,6 +167,7 @@ namespace PFC_Final
             private readonly string[] names;
             private readonly int sizeVector;
             private int maxStates = 1;
+            private int maxTransitions;
 
             public ModelWriter(List<DeterministicFiniteAutomaton> plants,
                 List<DeterministicFiniteAutomaton> supervisors, GeneratorOptions options)
@@ -219,11 +221,25 @@ namespace PFC_Final
                 Config.AppendLine("#pragma once");
                 Config.AppendLine($"#define SC_NUM_EVENTS {events.Length}U");
                 Config.AppendLine($"#define SC_MAX_STATES {maxStates}U");
+                Config.AppendLine($"#define SC_MAX_TRANSITIONS {maxTransitions}U");
                 Config.AppendLine($"#define SC_EVENT_QUEUE_CAPACITY {options.EventQueueCapacity}U");
                 Config.AppendLine($"#define SC_MAX_TRANSITIONS_PER_CYCLE {options.MaxTransitionsPerCycle}U");
                 Config.AppendLine($"#define SC_DEFAULT_DEBOUNCE_MS {options.DefaultDebounceMs}U");
-                if (options.Target == TargetBoard.ArduinoAvr) Config.AppendLine("#define SC_TARGET_AVR 1");
-                if (options.Target == TargetBoard.Esp32) Config.AppendLine("#define SC_TARGET_ESP32 1");
+                var target = options.Target switch
+                {
+                    TargetBoard.Auto => null,
+                    TargetBoard.ArduinoAvr => "SC_TARGET_AVR",
+                    TargetBoard.Esp8266 => "SC_TARGET_ESP8266",
+                    TargetBoard.Esp32 => "SC_TARGET_ESP32",
+                    TargetBoard.Esp32S2 => "SC_TARGET_ESP32_S2",
+                    TargetBoard.Esp32S3 => "SC_TARGET_ESP32_S3",
+                    TargetBoard.Esp32C3 => "SC_TARGET_ESP32_C3",
+                    TargetBoard.Esp32C6 => "SC_TARGET_ESP32_C6",
+                    TargetBoard.Esp32H2 => "SC_TARGET_ESP32_H2",
+                    TargetBoard.ArduinoGeneric => "SC_TARGET_ARDUINO_GENERIC",
+                    _ => throw new ArgumentOutOfRangeException(nameof(options.Target))
+                };
+                if (target != null) Config.AppendLine($"#define {target} 1");
                 Config.AppendLine($"#define SC_ESP32_TASK_CORE {options.Esp32TaskCore}U");
                 Config.AppendLine($"#define SC_ESP32_WATCHDOG {(options.EnableEsp32Watchdog ? 1 : 0)}");
                 Config.AppendLine($"#define SC_ESP32_LIGHT_SLEEP {(options.EnableEsp32LightSleep ? 1 : 0)}");
@@ -269,44 +285,59 @@ namespace PFC_Final
                 maxStates = Math.Max(maxStates, states.Length);
                 var indices = states.Select((state, i) => new { state, i }).ToDictionary(x => x.state, x => x.i);
                 var outgoing = machine.Transitions.ToLookup(t => t.Origin);
+                var offsets = new int[states.Length + 1];
+                var csrEvents = new List<int>();
+                var targets = new List<int>();
                 Source.AppendLine();
                 Source.AppendLine($"static const uint8_t {id}_alphabetMask[SC_EVENT_BYTES] SC_PROGMEM = {{ {Mask(machine.Events)} }};");
                 Source.AppendLine($"static const uint8_t {id}_enabledByState[{states.Length}U * SC_EVENT_BYTES] SC_PROGMEM = {{");
                 for (int i = 0; i < states.Length; i++)
                 {
-                    var enabled = outgoing[states[i]].Select(t => t.Trigger);
-                    Source.AppendLine($"    {Mask(enabled)}, // {i}: \"{EscapeLabel(states[i].ToString())}\"");
+                    var row = outgoing[states[i]];
+                    Source.AppendLine($"    {Mask(row.Select(t => t.Trigger))}, // {i}: \"{EscapeLabel(states[i].ToString())}\"");
+                    foreach (var transition in row.OrderBy(t => eventIds[t.Trigger]))
+                    {
+                        csrEvents.Add(eventIds[transition.Trigger]);
+                        targets.Add(indices[transition.Destination]);
+                    }
+                    offsets[i + 1] = csrEvents.Count;
                 }
                 Source.AppendLine("};");
-                Source.AppendLine($"static ScStateId {id}_transition(ScStateId state, ScEventId eventId) {{");
-                if (outgoing.Count == 0) Source.AppendLine("    (void)eventId;");
-                Source.AppendLine("    switch (state) {");
-                foreach (var group in outgoing)
-                {
-                    Source.AppendLine($"    case {indices[group.Key]}: switch (eventId) {{");
-                    foreach (var t in group)
-                        Source.AppendLine($"        case EVENT_{names[eventIds[t.Trigger]]}: return {indices[t.Destination]};");
-                    Source.AppendLine("        default: return state;");
-                    Source.AppendLine("    }");
-                }
-                Source.AppendLine("    default: return state;");
-                Source.AppendLine("    }");
-                Source.AppendLine("}");
+                if (csrEvents.Count > ushort.MaxValue)
+                    throw new ArgumentException($"{id} has too many transitions for ScTransitionOffset (maximum 65535).");
+                maxTransitions = Math.Max(maxTransitions, csrEvents.Count);
+                WriteCsrTable("ScTransitionOffset", $"{id}_csrOffsets", offsets);
+                WriteCsrTable("ScEventId", $"{id}_csrEvents", csrEvents);
+                WriteCsrTable("ScStateId", $"{id}_csrTargets", targets);
                 Source.AppendLine($"static const ScAutomatonDesc {id}_desc = {{");
                 Source.AppendLine($"    {states.Length}, {indices[machine.InitialState]}, {id}_alphabetMask, {id}_enabledByState,");
-                Source.AppendLine($"    {id}_transition, userOnEnter_{id}, userOnExit_{id}, userOnLoop_{id}");
+                Source.AppendLine($"    nullptr, userOnEnter_{id}, userOnExit_{id}, userOnLoop_{id},");
+                Source.AppendLine($"    {id}_csrOffsets, {id}_csrEvents, {id}_csrTargets");
                 Source.AppendLine("};");
                 HooksSource.AppendLine().AppendLine($"// {id}: \"{EscapeLabel(machine.Name)}\"");
                 foreach (string action in new[] { "Enter", "Exit", "Loop" })
                     Hook($"void userOn{action}_{id}(ScStateId state)", "(void)state;");
             }
 
+            private void WriteCsrTable(string type, string name, IReadOnlyList<int> entries)
+            {
+                // C++ arrays need at least one element even when all rows are empty.
+                var values = entries.Count == 0 ? "0" : string.Join(", ", entries);
+                Source.AppendLine($"static const {type} {name}[{Math.Max(1, entries.Count)}] SC_PROGMEM = {{ {values} }};");
+            }
+
             private void WriteEngine(int plantCount, int supervisorCount)
             {
                 Source.AppendLine();
-                // ScEngine copies both RAM masks, and reads the priority order directly (not via pgm_read_byte).
-                Source.AppendLine("static const ScEventMask controllableMask = {{ " + Mask(events.Where(e => e.IsControllable)) + " }};");
-                Source.AppendLine("static const ScEventMask uncontrollableMask = {{ " + Mask(events.Where(e => !e.IsControllable)) + " }};");
+                Source.AppendLine("static const uint8_t controllableMaskBytes[SC_EVENT_BYTES] SC_PROGMEM = { " + Mask(events.Where(e => e.IsControllable)) + " };");
+                Source.AppendLine("static const uint8_t uncontrollableMaskBytes[SC_EVENT_BYTES] SC_PROGMEM = { " + Mask(events.Where(e => !e.IsControllable)) + " };");
+                Source.AppendLine("static ScEventMask makeMaskFromProgmem(const uint8_t* p) {");
+                Source.AppendLine("    ScEventMask m;");
+                Source.AppendLine("    scMaskFromProgmem(m, p);");
+                Source.AppendLine("    return m;");
+                Source.AppendLine("}");
+                Source.AppendLine("static const ScEventMask controllableMask = makeMaskFromProgmem(controllableMaskBytes);");
+                Source.AppendLine("static const ScEventMask uncontrollableMask = makeMaskFromProgmem(uncontrollableMaskBytes);");
                 var priorities = new List<string>();
                 foreach (string name in options.ControllablePriorityOrder.Distinct())
                 {

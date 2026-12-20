@@ -2,7 +2,19 @@ using System.Collections.Generic;
 
 namespace PFC_Final
 {
-    public enum TargetBoard { Auto, ArduinoAvr, Esp32 }
+    public enum TargetBoard
+    {
+        Auto = 0,
+        ArduinoAvr = 1,
+        Esp32 = 2,
+        Esp8266 = 3,
+        Esp32S2,
+        Esp32S3,
+        Esp32C3,
+        Esp32C6,
+        Esp32H2,
+        ArduinoGeneric
+    }
     public enum TriggerMode { Rising, Falling, LevelHigh, LevelLow }
     public enum PriorityPolicy { RoundRobin, DeterministicPriority }
 

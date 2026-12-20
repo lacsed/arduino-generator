@@ -5,7 +5,7 @@
     <PackageId>UltraDES.ArduinoGenerator</PackageId>
     <Version>2.0.0</Version>
     <Authors>LACSED/UFMG</Authors>
-    <Description>Generate Arduino sketches for AVR and ESP32 from UltraDES plants and supervisors.</Description>
+    <Description>Generate sketches for AVR, ESP8266, ESP32 and generic Arduino boards from UltraDES plants and supervisors.</Description>
   </PropertyGroup>
 
   <ItemGroup>
