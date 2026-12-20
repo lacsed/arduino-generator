@@ -11,11 +11,12 @@ struct ScInputChannel {
     bool stableState;
     bool lastRawState;
     bool initialized;
+    bool pending;
 };
 
 inline void scInputInit(ScInputChannel& ch, ScTriggerMode mode, uint16_t debounceMs,
                         bool initialLevel = false, uint32_t nowMs = 0) {
-    ch = {nowMs, debounceMs, mode, initialLevel, initialLevel, true};
+    ch = {nowMs, debounceMs, mode, initialLevel, initialLevel, true, false};
 }
 
 inline bool scInputUpdate(ScInputChannel& ch, bool rawLevel, uint32_t nowMs) {
@@ -36,3 +37,11 @@ inline bool scInputUpdate(ScInputChannel& ch, bool rawLevel, uint32_t nowMs) {
     }
     return false;
 }
+
+// Keep tracking the debounced level even while retrying a full queue.
+inline bool scInputPollEdge(ScInputChannel& ch, bool rawLevel, uint32_t nowMs) {
+    if (scInputUpdate(ch, rawLevel, nowMs)) ch.pending = true;
+    return ch.pending;
+}
+
+inline void scInputAckEdge(ScInputChannel& ch) { ch.pending = false; }

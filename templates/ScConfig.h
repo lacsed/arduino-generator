@@ -11,7 +11,7 @@
 #ifndef SC_NUM_EVENTS
 #define SC_NUM_EVENTS 8U
 #endif
-#define SC_SIZE_VECTOR(n) (((n) == 0U) ? 1U : (((n) + 7U) / 8U))
+#define SC_SIZE_VECTOR(n) (((n) == 0UL) ? 1UL : (((uint32_t)(n) + 7UL) / 8UL))
 #define SC_EVENT_BYTES SC_SIZE_VECTOR(SC_NUM_EVENTS)
 
 #ifndef SC_MAX_STATES
@@ -20,6 +20,8 @@
 #ifndef SC_EVENT_QUEUE_CAPACITY
 #define SC_EVENT_QUEUE_CAPACITY 16U
 #endif
+static_assert(SC_EVENT_QUEUE_CAPACITY > 0 && SC_EVENT_QUEUE_CAPACITY < 65535U,
+              "SC_EVENT_QUEUE_CAPACITY must be between 1 and 65534");
 #ifndef SC_MAX_TRANSITIONS_PER_CYCLE
 #define SC_MAX_TRANSITIONS_PER_CYCLE 1U
 #endif

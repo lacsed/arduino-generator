@@ -3,9 +3,23 @@
 #include <stdint.h>
 
 // The core .cpp files can be compiled before any Arduino header is included.
-#if defined(ESP32) && defined(__has_include)
+#if defined(ESP_PLATFORM) || defined(ESP32) || defined(SC_TARGET_ESP32) || \
+    defined(SC_TARGET_ESP32_CLASSIC) || defined(SC_TARGET_ESP32_S2) || defined(SC_TARGET_ESP32_S3) || \
+    defined(SC_TARGET_ESP32_C3) || defined(SC_TARGET_ESP32_C6) || defined(SC_TARGET_ESP32_H2)
+#if defined(__has_include)
 #if __has_include(<sdkconfig.h>)
 #include <sdkconfig.h>
+#define SC_HAS_SDKCONFIG 1
+#endif
+#elif defined(ESP_PLATFORM)
+#include <sdkconfig.h>
+#endif
+#endif
+#ifndef SC_HAS_SDKCONFIG
+#if defined(ESP_PLATFORM)
+#define SC_HAS_SDKCONFIG 1
+#else
+#define SC_HAS_SDKCONFIG 0
 #endif
 #endif
 
@@ -47,7 +61,7 @@
 #define SC_PLATFORM_ESP32_H2 0
 #endif
 
-#if defined(ESP32) || defined(SC_TARGET_ESP32) || defined(SC_TARGET_ESP32_CLASSIC) || \
+#if defined(ESP32) || defined(ESP_PLATFORM) || defined(SC_TARGET_ESP32) || defined(SC_TARGET_ESP32_CLASSIC) || \
     SC_PLATFORM_ESP32_S2 || SC_PLATFORM_ESP32_S3 || SC_PLATFORM_ESP32_C3 || \
     SC_PLATFORM_ESP32_C6 || SC_PLATFORM_ESP32_H2
 #define SC_PLATFORM_ESP32 1
@@ -108,15 +122,17 @@
 #endif
 
 #ifndef SC_HAS_WIFI
-#if (SC_PLATFORM_ESP8266 || (SC_PLATFORM_ESP32 && !SC_PLATFORM_ESP32_H2)) && \
-    (!defined(CONFIG_ESP_WIFI_ENABLED) || CONFIG_ESP_WIFI_ENABLED)
+#if SC_PLATFORM_ESP8266 || (SC_PLATFORM_ESP32 && !SC_PLATFORM_ESP32_H2 && \
+    ((defined(CONFIG_ESP_WIFI_ENABLED) && CONFIG_ESP_WIFI_ENABLED) || \
+     (!SC_HAS_SDKCONFIG && !defined(CONFIG_ESP_WIFI_ENABLED))))
 #define SC_HAS_WIFI 1
 #else
 #define SC_HAS_WIFI 0
 #endif
 #endif
 #ifndef SC_HAS_BLE
-#if SC_PLATFORM_ESP32 && !SC_PLATFORM_ESP32_S2 && (!defined(CONFIG_BT_ENABLED) || CONFIG_BT_ENABLED)
+#if SC_PLATFORM_ESP32 && !SC_PLATFORM_ESP32_S2 && \
+    ((defined(CONFIG_BT_ENABLED) && CONFIG_BT_ENABLED) || (!SC_HAS_SDKCONFIG && !defined(CONFIG_BT_ENABLED)))
 #define SC_HAS_BLE 1
 #else
 #define SC_HAS_BLE 0

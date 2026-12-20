@@ -1,5 +1,11 @@
 #include "ScCore.h"
 
+#if (SC_PLATFORM_ARDUINO_GENERIC || SC_PLATFORM_ESP8266) && !defined(SC_QUEUE_LOCK)
+#include "ScHal.h"
+void scQueueCriticalEnter() { scHalCriticalEnter(); }
+void scQueueCriticalExit() { scHalCriticalExit(); }
+#endif
+
 ScEngine::ScEngine(ScAutomaton* plants, size_t numPlants, ScAutomaton* supervisors,
                    size_t numSupervisors, const ScEventMask& controllableMask,
                    const ScEventMask& uncontrollableMask, const ScEngineConfig& config)
@@ -15,13 +21,24 @@ ScEngine::ScEngine(ScAutomaton* plants, size_t numPlants, ScAutomaton* superviso
 }
 
 void ScEngine::reset(bool invokeEnterHooks) {
+    if (inStep_ || inReset_) return;
+    inReset_ = true;
     queue_.clear();
     scMaskZero(requests_);
     rrCursor_ = 0;
-    for (size_t i = 0; i < numPlants_; ++i) plants_[i].reset(invokeEnterHooks);
-    for (size_t i = 0; i < numSupervisors_; ++i) supervisors_[i].reset(invokeEnterHooks);
+    clearFault();
+    supervisorFaultCount_ = 0;
+    impossibleEventCount_ = 0;
+    for (size_t i = 0; i < numPlants_; ++i) plants_[i].reset(false);
+    for (size_t i = 0; i < numSupervisors_; ++i) supervisors_[i].reset(false);
     plantCacheDirty_ = true;
     supCacheDirty_ = true;
+    if (invokeEnterHooks) {
+        for (size_t i = 0; i < numPlants_; ++i) plants_[i].invokeEnterHook(plants_[i].currentState());
+        for (size_t i = 0; i < numSupervisors_; ++i)
+            supervisors_[i].invokeEnterHook(supervisors_[i].currentState());
+    }
+    inReset_ = false;
 }
 
 // A component only constrains events in its own alphabet.
@@ -63,7 +80,10 @@ void ScEngine::computeSupervisorEnabled(ScEventMask& out) const {
 }
 
 void ScEngine::computeEnabledEvents(ScEventMask& out) const {
-    scMaskAnd(out, plantEnabled(), supervisorEnabled());
+    // E = (P & U) | (P & S & C). Supervisors cannot veto physical inputs.
+    scMaskAnd(out, supervisorEnabled(), controllableMask_);
+    scMaskOr(out, out, uncontrollableMask_);
+    scMaskAnd(out, out, plantEnabled());
 }
 
 bool ScEngine::enqueueUncontrollable(ScEventId eventId) {
@@ -89,7 +109,7 @@ void ScEngine::setControllableRequests(const ScEventMask& requests) {
 }
 
 bool ScEngine::selectControllable(ScEventId& eventId) {
-    if (scMaskIsZero(requests_)) return false;
+    if (supervisorFaulted_ || scMaskIsZero(requests_)) return false;
     ScEventMask candidates;
     computeEnabledEvents(candidates);
     scMaskAnd(candidates, candidates, requests_);
@@ -118,37 +138,85 @@ bool ScEngine::selectControllable(ScEventId& eventId) {
     return true;
 }
 
-static void applyToGroup(ScAutomaton* machines, size_t count, ScEventId eventId, bool& dirty) {
+bool ScEngine::resolveGroup(ScAutomaton* machines, size_t count, ScEventId eventId) {
+    bool complete = true;
     for (size_t i = 0; i < count; ++i) {
-        const ScStateId before = machines[i].currentState();
-        machines[i].applyEvent(eventId);
-        if (machines[i].currentState() != before) dirty = true;
+        ScAutomaton& machine = machines[i];
+        if (machine.tryResolveEvent(eventId, machine.pendingState_) == ScApplyResult::MissingTransition)
+            complete = false;
+    }
+    return complete;
+}
+
+void ScEngine::commitGroup(ScAutomaton* machines, size_t count) {
+    for (size_t i = 0; i < count; ++i) {
+        ScAutomaton& machine = machines[i];
+        const ScStateId previous = machine.currentState();
+        machine.commitState(machine.pendingState_);
+        machine.pendingState_ = previous;
     }
 }
 
-void ScEngine::execute(ScEventId eventId, uint32_t nowMs) {
-    applyToGroup(supervisors_, numSupervisors_, eventId, supCacheDirty_);
-    applyToGroup(plants_, numPlants_, eventId, plantCacheDirty_);
+void ScEngine::notifyGroup(ScAutomaton* machines, size_t count) {
+    for (size_t i = 0; i < count; ++i) {
+        ScAutomaton& machine = machines[i];
+        if (machine.pendingState_ == machine.currentState()) continue;
+        machine.invokeExitHook(machine.pendingState_);
+        machine.invokeEnterHook(machine.currentState());
+    }
+}
+
+bool ScEngine::execute(ScEventId eventId, uint32_t nowMs) {
+    const bool plantsReady = resolveGroup(plants_, numPlants_, eventId);
+    const bool supervisorsReady = resolveGroup(supervisors_, numSupervisors_, eventId);
+    if (!plantsReady || (!supervisorsReady && !scMaskGetBit(uncontrollableMask_, eventId)))
+        return false;
+    if (!supervisorsReady) {
+        supervisorFaulted_ = true;
+        ++supervisorFaultCount_;  // One discrepancy per occurrence, not per supervisor.
+    }
+    commitGroup(supervisors_, numSupervisors_);
+    commitGroup(plants_, numPlants_);
+    plantCacheDirty_ = true;
+    supCacheDirty_ = true;
+
+    notifyGroup(supervisors_, numSupervisors_);
+    notifyGroup(plants_, numPlants_);
+    if (!supervisorsReady && config_.onSafeOutputs) config_.onSafeOutputs();
     if (config_.onEventExecuted) config_.onEventExecuted(eventId, nowMs);
+    return true;
 }
 
 uint8_t ScEngine::step(uint32_t nowMs) {
+    return stepWithIngress(nowMs, nullptr);
+}
+
+uint8_t ScEngine::stepWithIngress(uint32_t nowMs, bool (*receive)(ScEventId&)) {
+    if (inStep_ || inReset_) return 0;
+    inStep_ = true;
     // Zero removes the configured limit, up to the representable return count.
     const uint8_t limit = config_.maxTransitionsPerCycle ? config_.maxTransitionsPerCycle : UINT8_MAX;
     uint8_t fired = 0;
-    while (fired < limit) {
+    // Each iteration either fires, consumes one rejection, or stops. Never skip
+    // queued observations to issue a command when the rejection budget runs out.
+    size_t rejectsLeft = SC_EVENT_QUEUE_CAPACITY;
+    while (fired < limit && rejectsLeft) {
         ScEventId eventId;
-        if (queue_.pop(eventId)) {
-            // Physical occurrences cannot be vetoed by a supervisor. Recheck
-            // against the current plant state after every preceding transition.
-            if (!scMaskGetBit(uncontrollableMask_, eventId) || !scMaskGetBit(plantEnabled(), eventId)) continue;
+        if (queue_.pop(eventId) || (receive && receive(eventId))) {
+            if (!scMaskGetBit(uncontrollableMask_, eventId) || !scMaskGetBit(plantEnabled(), eventId) ||
+                !execute(eventId, nowMs)) {
+                ++impossibleEventCount_;
+                --rejectsLeft;
+                continue;
+            }
         } else {
             if (!selectControllable(eventId)) break;
             clearControllableRequest(eventId);
+            if (!execute(eventId, nowMs)) break;
         }
-        execute(eventId, nowMs);
         ++fired;
     }
     for (size_t i = 0; i < numPlants_; ++i) plants_[i].runLoop();
+    inStep_ = false;
     return fired;
 }

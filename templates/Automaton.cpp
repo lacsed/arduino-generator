@@ -11,9 +11,9 @@ void ScAutomaton::attach(const ScAutomatonDesc* desc) {
     reset(false);
 }
 
-void ScAutomaton::reset(bool invokeEnterHook) {
+void ScAutomaton::reset(bool callEnter) {
     state_ = desc_ ? desc_->initialState : 0;
-    if (invokeEnterHook && desc_ && desc_->onEnterState) desc_->onEnterState(state_);
+    if (callEnter) invokeEnterHook(state_);
 }
 
 void ScAutomaton::getAlphabet(ScEventMask& out) const {
@@ -23,7 +23,7 @@ void ScAutomaton::getAlphabet(ScEventMask& out) const {
 
 void ScAutomaton::getEnabledEvents(ScEventMask& out) const {
     if (desc_ && desc_->enabledByState) {
-        scMaskFromProgmem(out, desc_->enabledByState + static_cast<size_t>(state_) * SC_EVENT_BYTES);
+        scMaskFromProgmem(out, desc_->enabledByState + static_cast<uint32_t>(state_) * SC_EVENT_BYTES);
     } else {
         scMaskZero(out);
     }
@@ -64,23 +64,58 @@ bool lookupTransition(const ScAutomatonDesc& desc, ScStateId state, ScEventId ev
 }
 } // namespace
 
-bool ScAutomaton::applyEvent(ScEventId eventId) {
-    if (!desc_ || !desc_->alphabetMask) return false;
+ScApplyResult ScAutomaton::tryResolveEvent(ScEventId eventId, ScStateId& nextState) const {
+    nextState = state_;
+    if (!desc_ || !desc_->alphabetMask) return ScApplyResult::NotInAlphabet;
     // Read only the relevant flash byte, not a whole mask per component.
     const size_t index = eventId;
     const size_t count = SC_NUM_EVENTS;
-    if (index >= count) return false;
+    if (index >= count) return ScApplyResult::NotInAlphabet;
     const uint8_t bits = SC_READ_BYTE(desc_->alphabetMask + (index >> 3));
-    if (!(bits & (1U << (index & 7U)))) return false;
+    const uint8_t bit = 1U << (index & 7U);
+    if (!(bits & bit)) return ScApplyResult::NotInAlphabet;
 
     ScStateId next;
-    if (desc_->transitionFn) next = desc_->transitionFn(state_, eventId);
-    else if (!lookupTransition(*desc_, state_, eventId, next)) return false;
-    if (next >= desc_->numStates) return false;
-    if (next != state_) {
-        if (desc_->onExitState) desc_->onExitState(state_);
-        state_ = next;
-        if (desc_->onEnterState) desc_->onEnterState(state_);
+    if (desc_->transitionFn) {
+        // Legacy transition functions may return the current state for disabled events.
+        const uint32_t offset = static_cast<uint32_t>(state_) * SC_EVENT_BYTES + (index >> 3);
+        if (desc_->enabledByState && !(SC_READ_BYTE(desc_->enabledByState + offset) & bit))
+            return ScApplyResult::MissingTransition;
+        next = desc_->transitionFn(state_, eventId);
+    } else if (!lookupTransition(*desc_, state_, eventId, next)) {
+        return ScApplyResult::MissingTransition;
+    }
+    if (next >= desc_->numStates) return ScApplyResult::MissingTransition;
+    nextState = next;
+    return ScApplyResult::Applied;
+}
+
+void ScAutomaton::commitState(ScStateId nextState) {
+    if (desc_ && nextState < desc_->numStates) state_ = nextState;
+}
+
+void ScAutomaton::commitState(ScStateId nextState, bool& changed, ScStateId& previous) {
+    previous = state_;
+    commitState(nextState);
+    changed = state_ != previous;
+}
+
+void ScAutomaton::invokeExitHook(ScStateId previous) {
+    if (desc_ && desc_->onExitState) desc_->onExitState(previous);
+}
+
+void ScAutomaton::invokeEnterHook(ScStateId current) {
+    if (desc_ && desc_->onEnterState) desc_->onEnterState(current);
+}
+
+bool ScAutomaton::applyEvent(ScEventId eventId) {
+    ScStateId next, previous;
+    if (tryResolveEvent(eventId, next) != ScApplyResult::Applied) return false;
+    bool changed;
+    commitState(next, changed, previous);
+    if (changed) {
+        invokeExitHook(previous);
+        invokeEnterHook(next);
     }
     return true;
 }

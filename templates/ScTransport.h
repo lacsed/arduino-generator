@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ScConfig.h"
+#include <limits.h>
 #include <stddef.h>
 
 class IScTransport {
@@ -67,10 +68,20 @@ private:
 // Pass esp_now_send and the address of an already registered peer.
 class ScEspNowTransport : public IScTransport {
 public:
+#if SC_PLATFORM_ESP8266
+    typedef int (*SendFn)(uint8_t*, uint8_t*, int);
+#else
     typedef int (*SendFn)(const uint8_t*, const uint8_t*, size_t);
+#endif
     ScEspNowTransport(SendFn sendFn, const uint8_t* peer) : sendFn_(sendFn), peer_(peer) {}
     bool send(const uint8_t* data, size_t length) override {
+#if SC_PLATFORM_ESP8266
+        // The legacy SDK takes mutable pointers but only reads the frame.
+        return sendFn_ && length <= INT_MAX &&
+               sendFn_(const_cast<uint8_t*>(peer_), const_cast<uint8_t*>(data), static_cast<int>(length)) == 0;
+#else
         return sendFn_ && sendFn_(peer_, data, length) == 0;
+#endif
     }
 private:
     SendFn sendFn_;

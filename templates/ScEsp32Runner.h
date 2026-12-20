@@ -20,11 +20,16 @@ struct ScEsp32RunnerConfig {
 
 // Returns false before startup or when the interrupt queue is full.
 bool SC_IRAM_ATTR scPushEventFromIsr(ScEventId eventId);
+uint32_t scEsp32IsrOverflowCount();
 
 class ScEsp32Runner {
 public:
+    // Publish the ISR queue before installing interrupts, without starting a task.
+    static bool prepare();
     // One long-lived engine owns the ISR queue. Call once from setup().
     static bool start(ScEngine* engine, void (*pollInputsFn)(uint32_t),
                       const ScEsp32RunnerConfig& cfg);
+    // Keep servicing the same queue from loop() if task creation failed.
+    static void pollFallback();
 };
 #endif

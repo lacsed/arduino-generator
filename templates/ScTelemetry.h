@@ -19,6 +19,8 @@ class ScTelemetry {
 public:
     typedef const char* (*NameFn)(ScEventId);
 
+    static uint32_t droppedCount() { return instance().dropped_; }
+
     // Configure once before starting the engine. The transport is caller-owned.
     static void begin(IScTransport& transport, NameFn lookup = nullptr) {
         instance().transport_ = &transport;
@@ -33,23 +35,30 @@ public:
 
     static bool publish(const ScTelemetryEvent& event) {
         IScTransport* transport = instance().transport_;
-        if (!transport) return false;
+        if (!transport) return drop();
         // One tab-separated record per event. Names must be single-line RAM strings.
         char line[96];
         const int length = snprintf(line, sizeof(line), "%lu\t%u\t%s\n",
                                     static_cast<unsigned long>(event.timestampMs),
                                     static_cast<unsigned>(event.eventId),
                                     event.eventName ? event.eventName : "");
-        if (length < 0 || static_cast<size_t>(length) >= sizeof(line)) return false;
-        return transport->send(reinterpret_cast<const uint8_t*>(line), static_cast<size_t>(length));
+        if (length < 0 || static_cast<size_t>(length) >= sizeof(line)) return drop();
+        if (!transport->send(reinterpret_cast<const uint8_t*>(line), static_cast<size_t>(length)))
+            return drop();
+        return true;
     }
 
 private:
+    static bool drop() {
+        ++instance().dropped_;
+        return false;
+    }
     static ScTelemetry& instance() {
         static ScTelemetry telemetry;
         return telemetry;
     }
     IScTransport* transport_ = nullptr;
     NameFn lookup_ = nullptr;
+    uint32_t dropped_ = 0;
 };
 #endif

@@ -34,9 +34,12 @@ void setup() {
     ScTelemetry::begin(serialTransport);
 #endif
     scEngine = &scCreateEngine(SC_SKETCH_EVENT_CALLBACK);
+    scEngine->reset();
+#if SC_PLATFORM_ESP32 && SC_HAS_FREERTOS && defined(SC_ENABLE_ESP32_FREERTOS)
+    ScEsp32Runner::prepare();
+#endif
     // Other transports can call ScTelemetry::begin() from scUserSetup.
     scUserSetup(*scEngine);
-    scEngine->reset();
 #if SC_PLATFORM_ESP32 && SC_HAS_FREERTOS && defined(SC_ENABLE_ESP32_FREERTOS)
     ScEsp32RunnerConfig cfg;
     runnerStarted = ScEsp32Runner::start(scEngine, pollInputs, cfg);
@@ -47,10 +50,12 @@ void loop() {
 #if SC_PLATFORM_ESP32 && SC_HAS_FREERTOS && defined(SC_ENABLE_ESP32_FREERTOS)
     if (runnerStarted) {
         scHalDelayMs(100);
-        return;
+    } else {
+        ScEsp32Runner::pollFallback();
     }
-#endif
+#else
     const uint32_t nowMs = scHalMillis();
     pollInputs(nowMs);
     scEngine->step(nowMs);
+#endif
 }
