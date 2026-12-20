@@ -10,7 +10,11 @@ static_assert(SC_SIZE_VECTOR(7) == 1 && SC_SIZE_VECTOR(8) == 1);
 static_assert(SC_SIZE_VECTOR(9) == 2 && SC_SIZE_VECTOR(16) == 2);
 static_assert(SC_SIZE_VECTOR(17) == 3 && SC_SIZE_VECTOR(32) == 4);
 static_assert(SC_EVENT_BYTES == (SC_NUM_EVENTS + 7U) / 8U);
+#if SC_ARCH_32BIT
+static_assert(sizeof(ScEventMask) == SC_EVENT_WORDS * sizeof(uint32_t));
+#else
 static_assert(sizeof(ScEventMask) == SC_EVENT_BYTES);
+#endif
 static_assert(std::is_same_v<Event, ScEventMask>);
 static_assert(std::is_same_v<ScEventId, std::conditional_t<(SC_NUM_EVENTS <= 255), uint8_t, uint16_t>>);
 static_assert(std::is_same_v<ScStateId, std::conditional_t<(SC_MAX_STATES <= 255), uint8_t, uint16_t>>);
@@ -29,11 +33,19 @@ void testBitset() {
         scMaskFillAll(prefix, n);
         scMaskNot(inverse, empty, n);
         if (n == SC_NUM_EVENTS) assert(scMaskEqual(prefix, all));
+#if SC_ARCH_32BIT
+        for (size_t i = 0; i < SC_EVENT_WORDS * 32; ++i) {
+            const uint32_t bit = 1UL << (i & 31U);
+            assert(bool(prefix.words[i >> 5] & bit) == (i < n));
+            assert(bool(inverse.words[i >> 5] & bit) == (i < n));
+        }
+#else
         for (size_t i = 0; i < SC_EVENT_BYTES * 8; ++i) {
             const uint8_t bit = 1U << (i % 8);
             assert(bool(prefix.bytes[i / 8] & bit) == (i < n));
             assert(bool(inverse.bytes[i / 8] & bit) == (i < n));
         }
+#endif
     }
 
     for (size_t i = 0; i < SC_NUM_EVENTS; ++i) {
@@ -326,11 +338,59 @@ void testLifecycle() {
 
 #endif
 
+
+void testFindNextSetBit() {
+    ScEventMask mask{};
+    size_t found = 999;
+    assert(!scMaskFindNextSetBit(mask, 0, found));
+    scMaskSetBit(mask, 0);
+    if (SC_NUM_EVENTS > 1) scMaskSetBit(mask, SC_NUM_EVENTS - 1);
+    assert(scMaskFindNextSetBit(mask, 0, found) && found == 0);
+    if (SC_NUM_EVENTS > 1) {
+        assert(scMaskFindNextSetBit(mask, 1, found) && found == SC_NUM_EVENTS - 1);
+        assert(scMaskFindNextSetBit(mask, SC_NUM_EVENTS - 1, found) && found == SC_NUM_EVENTS - 1);
+    }
+    assert(!scMaskFindNextSetBit(mask, SC_NUM_EVENTS, found));
+}
+
+#if SC_NUM_EVENTS >= 16
+void testCsrTransitions() {
+    // State 0 has 10 outgoing transitions (out-degree > 8 -> binary search path).
+    // State 1 has 2 outgoing transitions (out-degree <= 8 -> linear scan path).
+    static const uint8_t alpha[SC_EVENT_BYTES] SC_PROGMEM = {0xFF, 0x03};
+    static const uint8_t enabled[2 * SC_EVENT_BYTES] SC_PROGMEM = {0xFF, 0x03, 0x03, 0x00};
+    static const ScTransitionOffset offsets[3] SC_PROGMEM = {0, 10, 12};
+    static const ScEventId events[12] SC_PROGMEM = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 0, 1};
+    static const ScStateId targets[12] SC_PROGMEM = {1, 0, 1, 0, 1, 0, 1, 0, 1, 1, 0, 0};
+
+    ScAutomatonDesc desc{2, 0, alpha, enabled, nullptr, nullptr, nullptr, nullptr, offsets, events, targets};
+    ScAutomaton aut(&desc);
+    aut.reset(false);
+    assert(aut.currentState() == 0);
+    // Undefined event 15 -> self-loop (no change)
+    assert(!aut.applyEvent(15));
+    assert(aut.currentState() == 0);
+    // Binary search hit on event 9 -> state 1
+    assert(aut.applyEvent(9));
+    assert(aut.currentState() == 1);
+    // Linear scan hit on event 0 -> state 0
+    assert(aut.applyEvent(0));
+    assert(aut.currentState() == 0);
+    // Binary search hit on event 0 -> state 1
+    assert(aut.applyEvent(0));
+    assert(aut.currentState() == 1);
+}
+#endif
+
 } // namespace
 
 int main() {
     testBitset();
+    testFindNextSetBit();
     testEdges();
+#if SC_NUM_EVENTS >= 16
+    testCsrTransitions();
+#endif
 #if SC_NUM_EVENTS >= 4
     testQueue();
     testPlantComposition();

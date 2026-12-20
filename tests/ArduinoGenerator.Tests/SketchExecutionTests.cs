@@ -1,17 +1,26 @@
 using System.Diagnostics;
 using PFC_Final;
+using UltraDES;
 
 namespace ArduinoGenerator.Tests;
 
 public class SketchExecutionTests : GeneratorTest
 {
     [Theory]
-    [InlineData(TargetBoard.ArduinoAvr, "avr", "__AVR__")]
-    [InlineData(TargetBoard.Esp32, "esp32", "ESP32")]
-    public async Task GeneratedSketchRunsWithBoardMocks(TargetBoard target, string board, string macro)
+    [InlineData(TargetBoard.Auto, "host")]
+    [InlineData(TargetBoard.ArduinoAvr, "avr")]
+    [InlineData(TargetBoard.Esp8266, "arduino")]
+    [InlineData(TargetBoard.Esp32, "esp32")]
+    [InlineData(TargetBoard.Esp32S2, "esp32")]
+    [InlineData(TargetBoard.Esp32S3, "esp32")]
+    [InlineData(TargetBoard.Esp32C3, "esp32")]
+    [InlineData(TargetBoard.Esp32C6, "esp32")]
+    [InlineData(TargetBoard.Esp32H2, "esp32")]
+    [InlineData(TargetBoard.ArduinoGeneric, "arduino")]
+    public async Task GeneratedSketchRunsWithBoardMocks(TargetBoard target, string board)
     {
         Options.Target = target;
-        if (target == TargetBoard.Esp32)
+        if (board == "esp32")
         {
             Options.EnableEsp32FreeRtos = true;
             Options.EnableEsp32LightSleep = true;
@@ -19,14 +28,34 @@ public class SketchExecutionTests : GeneratorTest
             Options.ControllablePriorityPolicy = PriorityPolicy.DeterministicPriority;
             Options.ControllablePriorityOrder = ["início-1"];
         }
-        Generate();
+        var (plants, supervisors) = Interlocks();
+        // A wide row requires binary search, 16-bit offsets and multiple mask words.
+        var idle = new State("idle", Marking.Marked);
+        var busy = new State("busy", Marking.Unmarked);
+        var choices = Enumerable.Range(0, 256).Select(i =>
+            new Transition(idle, new Event($"choice_{i}", Controllability.Controllable), busy));
+        plants.Add(new DeterministicFiniteAutomaton(choices, idle, "Choices"));
+        var sensor = new Event("wide_sensor", Controllability.Uncontrollable);
+        plants.Add(new DeterministicFiniteAutomaton(new[] { new Transition(idle, sensor, busy) }, idle, "Sensor"));
+        INOGenerator.ConvertDEStoINO(plants, supervisors, Options);
 
-        var mocks = Path.Combine(FindMocks(), board);
+        var mocks = FindMocks();
+        var localMocks = Path.Combine(Directory.GetParent(mocks)!.Parent!.FullName, "ArduinoGenerator.Tests", "mocks");
+        var flags = new List<string> { "-std=c++17", "-Wall", "-Wextra", "-Werror", "-I." };
+        if (board == "arduino")
+        {
+            flags.Add($"-I{localMocks}");
+            flags.Add($"-I{mocks}");
+        }
+        else if (board != "host") flags.Add($"-I{Path.Combine(mocks, board)}");
+        if (target is TargetBoard.Esp32C3 or TargetBoard.Esp32C6 or TargetBoard.Esp32H2)
+            flags.AddRange(["-include", Path.Combine(localMocks, "RiscV.h")]);
+
         var harness = Path.Combine(AppContext.BaseDirectory, "test_sketch.cpp");
         var binary = OutputPath("test_sketch");
-        await Run("g++", "-std=c++17", "-Wall", "-Wextra", "-Werror", $"-D{macro}",
-            $"-I{mocks}", "-I.", "-x", "c++", "Factory.ino", "ScGeneratedModel.cpp",
-            "UserHooks.cpp", "ScCore.cpp", "Automaton.cpp", "ScEsp32Runner.cpp", harness, "-o", binary);
+        flags.AddRange(["-x", "c++", "Factory.ino", "ScGeneratedModel.cpp", "UserHooks.cpp",
+            "ScCore.cpp", "Automaton.cpp", "ScEsp32Runner.cpp", harness, "-o", binary]);
+        await Run("g++", flags.ToArray());
         await Run(binary);
     }
 

@@ -2,13 +2,17 @@
 #include "ScGeneratedModel.h"
 #include <cassert>
 #include <cstring>
-#ifdef ESP32
+#if SC_PLATFORM_ESP32
 #include <Arduino.h>
 #include <freertos/task.h>
-static_assert(SC_TARGET_ESP32 && SC_ENABLE_ESP32_FREERTOS && SC_ESP32_LIGHT_SLEEP &&
-              SC_ENABLE_TELEMETRY_SERIAL);
+static_assert(SC_HAS_FREERTOS && SC_ENABLE_ESP32_FREERTOS && SC_ESP32_LIGHT_SLEEP && SC_ENABLE_TELEMETRY_SERIAL);
+static_assert(SC_IS_RISCV == (SC_PLATFORM_ESP32_C3 || SC_PLATFORM_ESP32_C6 || SC_PLATFORM_ESP32_H2));
+#elif SC_PLATFORM_AVR
+static_assert(SC_HAS_PROGMEM && !SC_ARCH_32BIT);
+#elif SC_PLATFORM_ESP8266
+static_assert(SC_HAS_PROGMEM && SC_ARCH_32BIT && !SC_HAS_FREERTOS);
 #else
-static_assert(SC_TARGET_AVR);
+static_assert(SC_PLATFORM_ARDUINO_GENERIC || SC_PLATFORM_HOST);
 #endif
 
 void setup();
@@ -40,14 +44,35 @@ static void checkComposition() {
     assert(scMaskGetBit(enabled, EVENT_SWITCH));
 }
 
+static void checkWideMasksAndCsr() {
+    static_assert(SC_NUM_EVENTS == 263 && SC_MAX_TRANSITIONS == 256);
+    static_assert(sizeof(ScTransitionOffset) == 2 && sizeof(ScEventId) == 2);
+    static_assert(sizeof(ScMaskUnit) == (SC_PLATFORM_AVR ? 1 : 4));
+    static_assert(EVENT_CHOICE_255 > 31 && EVENT_WIDE_SENSOR > 255);
+    scEngine.reset();
+    assert(!scEngine.requestControllable(EVENT_WIDE_SENSOR));
+    assert(!scEngine.enqueueUncontrollable(EVENT_CHOICE_255));
+    assert(scEngine.requestControllable(EVENT_CHOICE_255));
+    assert(scEngine.enqueueUncontrollable(EVENT_WIDE_SENSOR));
+    assert(scEngine.step(5) == 1);
+    ScEventMask enabled;
+    scEngine.computeEnabledEvents(enabled);
+    assert(!scMaskGetBit(enabled, EVENT_WIDE_SENSOR));
+    assert(scMaskGetBit(enabled, EVENT_CHOICE_255));
+    assert(scEngine.step(6) == 1);
+    scEngine.computeEnabledEvents(enabled);
+    assert(!scMaskGetBit(enabled, EVENT_CHOICE_255));
+}
+
 int main() {
     setup();
     loop();
-    static_assert(SC_NUM_EVENTS == 6 && EVENT_01_START != EVENT_01_START_2);
+    static_assert(EVENT_01_START != EVENT_01_START_2);
     assert(std::strcmp(scEventName(EVENT_01_START), "01_start") == 0);
     assert(std::strcmp(scEventName(EVENT_01_START_2), "01-start") == 0);
     checkComposition();
-#ifdef ESP32
+    checkWideMasksAndCsr();
+#if SC_PLATFORM_ESP32
     // The mock registers the runner but leaves engine stepping to the test.
     assert(mockTask != nullptr);
     scEngine.reset();

@@ -56,6 +56,51 @@ public class GeneratedModelTests : GeneratorTest
         CheckMasks("plant_1", sensor | shared, sensor, shared);
         CheckMasks("supervisor_0", start | shared | toggle | localA, start | shared | toggle | localA, toggle);
         CheckMasks("supervisor_1", toggle | shared | sensor | localB, toggle | shared | sensor | localB, shared);
+        Assert.Equal(sensor, Assert.Single(MaskBytes(source, "uncontrollableMaskBytes")));
+        Assert.Equal((byte)(start | toggle | shared | localA | localB), Assert.Single(MaskBytes(source, "controllableMaskBytes")));
+    }
+
+    [Fact]
+    public void CsrRowsUseGlobalEventOrderAndKeepMatchingTargetsAndEmptyRows()
+    {
+        var first = new Event("first", Controllability.Controllable);
+        var second = new Event("second", Controllability.Controllable);
+        var open = new State("open", Marking.Marked);
+        var end = new State("end", Marking.Unmarked);
+        var machine = new Dfa(new[]
+        {
+            new Transition(open, second, end),
+            new Transition(open, first, open)
+        }, open, "Reversed");
+        INOGenerator.ConvertDEStoINO([SelfLoops(["first", "second"]), machine], [machine], Options);
+
+        var source = Read("ScGeneratedModel.cpp");
+        Assert.Contains("#define EVENT_FIRST 0", Read("ScGeneratedModel.h"));
+        Assert.Contains("#define SC_MAX_TRANSITIONS 2U", Read("ScGeneratedConfig.h"));
+        Assert.DoesNotContain("switch (state)", source);
+        Assert.DoesNotContain("_transition(", source);
+        foreach (var id in new[] { "plant_1", "supervisor_0" })
+        {
+            Assert.Contains($"static const ScTransitionOffset {id}_csrOffsets[3] SC_PROGMEM = {{ 0, 2, 2 }};", source);
+            Assert.Contains($"static const ScEventId {id}_csrEvents[2] SC_PROGMEM = {{ 0, 1 }};", source);
+            Assert.Contains($"static const ScStateId {id}_csrTargets[2] SC_PROGMEM = {{ 0, 1 }};", source);
+            Assert.Contains($"nullptr, userOnEnter_{id}, userOnExit_{id}, userOnLoop_{id},", source);
+            Assert.Contains($"{id}_csrOffsets, {id}_csrEvents, {id}_csrTargets", source);
+        }
+    }
+
+    [Fact]
+    public void EmptyAutomatonUsesDummyEntriesOutsideTheCsrRange()
+    {
+        INOGenerator.ConvertDEStoINO([SelfLoops([])], [], Options);
+
+        var source = Read("ScGeneratedModel.cpp");
+        Assert.Contains("#define SC_MAX_TRANSITIONS 0U", Read("ScGeneratedConfig.h"));
+        Assert.Contains("plant_0_csrOffsets[2] SC_PROGMEM = { 0, 0 };", source);
+        Assert.Contains("plant_0_csrEvents[1] SC_PROGMEM = { 0 };", source);
+        Assert.Contains("plant_0_csrTargets[1] SC_PROGMEM = { 0 };", source);
+        Assert.Equal(new byte[] { 0 }, MaskBytes(source, "controllableMaskBytes"));
+        Assert.Equal(new byte[] { 0 }, MaskBytes(source, "uncontrollableMaskBytes"));
     }
 
     [Theory]
@@ -66,15 +111,21 @@ public class GeneratedModelTests : GeneratorTest
     [InlineData(16)]
     [InlineData(17)]
     [InlineData(32)]
+    [InlineData(33)]
+    [InlineData(255)]
+    [InlineData(256)]
     public void EventCountDeterminesMaskWidthAndUnusedBits(int count)
     {
         var machine = SelfLoops(Enumerable.Range(0, count).Select(i => $"event_{i}"));
         INOGenerator.ConvertDEStoINO([machine], [machine], Options);
 
         Assert.Contains($"#define SC_NUM_EVENTS {count}U", File.ReadLines(OutputPath("ScGeneratedConfig.h")));
+        Assert.Contains($"#define SC_MAX_TRANSITIONS {count}U", File.ReadLines(OutputPath("ScGeneratedConfig.h")));
         var source = Read("ScGeneratedModel.cpp");
         var expected = Enumerable.Repeat(byte.MaxValue, (count + 7) / 8).ToArray();
         if (count % 8 != 0) expected[^1] = (byte)((1 << (count % 8)) - 1);
+        Assert.Equal(expected, MaskBytes(source, "controllableMaskBytes"));
+        Assert.Equal(new byte[expected.Length], MaskBytes(source, "uncontrollableMaskBytes"));
         foreach (var machineId in new[] { "plant_0", "supervisor_0" })
         {
             Assert.Equal(expected, MaskBytes(source, machineId + "_alphabetMask"));

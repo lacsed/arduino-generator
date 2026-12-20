@@ -17,3 +17,4 @@ inline void portEXIT_CRITICAL(portMUX_TYPE* mux) { --mux->depth; }
 inline void portENTER_CRITICAL_ISR(portMUX_TYPE* mux) { portENTER_CRITICAL(mux); }
 inline void portEXIT_CRITICAL_ISR(portMUX_TYPE* mux) { portEXIT_CRITICAL(mux); }
 inline void portYIELD_FROM_ISR() {}
+inline void portYIELD_FROM_ISR(BaseType_t) {}
