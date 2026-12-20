@@ -51,6 +51,52 @@ pio run -e esp32-c3-devkitm-1 # ESP32-C3
 
 Para gravar, acrescente `-t upload` ao comando escolhido, por exemplo, `pio run -e uno -t upload`.
 
+## Linha de comando (ArduinoGenerator.Cli)
+
+Use a CLI para analisar ou gerar um projeto a partir de arquivos JSON do UltraDES. Para exportar os autômatos em C#, use `DeterministicFiniteAutomaton.ToJsonFile("planta.json", planta)` e `DeterministicFiniteAutomaton.ToJsonFile("supervisor.json", supervisor)`. Cada arquivo pode conter vários autômatos. Repita `--plant` ou `--supervisor` para carregar mais arquivos, na ordem informada. É preciso fornecer pelo menos uma planta.
+
+Na raiz do repositório, compile a solução e execute a DLL:
+
+```bash
+dotnet build ArduinoGenerator.sln --configuration Release
+cli=src/ArduinoGenerator.Cli/bin/Release/net8.0/ArduinoGenerator.Cli.dll
+dotnet "$cli" --help
+dotnet "$cli" analyze --plant planta.json --supervisor supervisor.json --report json
+dotnet "$cli" generate --plant planta.json --supervisor supervisor.json --dry-run --target uno --compression csr
+dotnet "$cli" generate --plant planta.json --supervisor supervisor.json --out MinhaFabrica --target esp32 --compression auto
+```
+
+`analyze` e `generate --dry-run` executam apenas `INOGenerator.Analyze`, sem criar a pasta de saída. `generate` verifica o relatório antes de gravar. O formato padrão é `--report text`; com `--report json`, a saída padrão contém somente o `GenerationReport`, com os nomes das propriedades C# e os valores das enumerações em texto.
+
+- `--target`: `auto` (padrão), `uno`, `mega`, `avr`, `esp8266`, `esp32`, `esp32s2`, `esp32s3`, `esp32c3`, `esp32c6`, `esp32h2` ou `generic`. Use `uno` ou `mega` para estimar a memória da placa específica; `avr` usa o orçamento do Uno.
+- `--compression`: `auto` (padrão), `none`, `dedup` ou `csr`. `--no-parallel` desativa a construção paralela das tabelas.
+- `--max-analysis-states <n>`: limita a exploração a 50.000 estados conjuntos por padrão. Use `0` para avaliar a estrutura e a memória sem verificar o comportamento.
+- Somente em `generate`: `--out <pasta>` (padrão `GeneratedSketch`), `--sketch-name <nome>` (padrão: nome da pasta), `--no-label-comments` e `--overwrite-user-files`. Esta última opção substitui os hooks do usuário e o `platformio.ini`.
+
+O código de saída é `0` para sucesso, inclusive com avisos, `1` para erros no relatório e `2` para falhas de argumentos, leitura ou gravação. Com `--strict`, qualquer aviso ou violação também retorna `1` e impede a geração. O veto de um evento não controlável (`TCS001`) já é erro sem `--strict`.
+
+### Manifesto JSON
+
+Como alternativa a `--plant` e `--supervisor`, salve um `manifest.json`:
+
+```json
+{
+  "plants": ["planta.json"],
+  "supervisors": ["supervisor.json"],
+  "target": "esp32",
+  "out": "MinhaFabrica",
+  "compression": "auto",
+  "sketchName": "MinhaFabrica"
+}
+```
+
+```bash
+dotnet "$cli" analyze --manifest manifest.json --strict
+dotnet "$cli" generate --manifest manifest.json
+```
+
+Só as listas `plants` e `supervisors` são obrigatórias. Use `"supervisors": []` se não houver supervisor. Caminhos relativos no manifesto, inclusive `out`, partem da pasta do manifesto. As opções explícitas da CLI prevalecem sobre o manifesto; caminhos passados na linha de comando partem do diretório de trabalho.
+
 ## Estrutura da solução
 
 A solução usa projetos no formato SDK do .NET 8 (`net8.0`).
@@ -59,6 +105,7 @@ A solução usa projetos no formato SDK do .NET 8 (`net8.0`).
 | --- | --- |
 | [ArduinoGenerator.sln](ArduinoGenerator.sln) | Solução para compilar os projetos .NET e executar os testes incluídos nela. |
 | [src/ArduinoGenerator/](src/ArduinoGenerator/) | Biblioteca pronta para empacotamento NuGet como `UltraDES.ArduinoGenerator`, com os templates C++ incorporados ao assembly. |
+| [src/ArduinoGenerator.Cli/](src/ArduinoGenerator.Cli/) | Executável .NET 8 para analisar modelos UltraDES e gerar sketches a partir de JSON. |
 | [samples/ArduinoGenerator.Sample/](samples/ArduinoGenerator.Sample/) | Aplicação de console que gera o projeto de exemplo. |
 | [tests/ArduinoGenerator.Tests/](tests/ArduinoGenerator.Tests/) | Testes xUnit do gerador, incluindo a execução dos sketches no host e com simulações das placas. |
 | [tests/cpp/](tests/cpp/) | Testes nativos do motor no computador (host) e testes com mocks de AVR e ESP32. |
@@ -66,7 +113,7 @@ A solução usa projetos no formato SDK do .NET 8 (`net8.0`).
 
 ## API C#
 
-O namespace continua sendo `PFC_Final`. As duas sobrecargas recebem `plants` e `supervisors` como listas de `UltraDES.DeterministicFiniteAutomaton`. A chamada original usa os valores padrão:
+O namespace continua sendo `PFC_Final`. Os métodos recebem `plants` e `supervisors` como listas de `UltraDES.DeterministicFiniteAutomaton`. A chamada original usa os valores padrão:
 
 ```csharp
 INOGenerator.ConvertDEStoINO(plants, supervisors);
@@ -90,6 +137,41 @@ var options = new GeneratorOptions
 INOGenerator.ConvertDEStoINO(plants, supervisors, options);
 ```
 
+### Análise e relatório de geração
+
+`INOGenerator.Analyze` não lê templates nem grava arquivos. Use o [GenerationReport](src/ArduinoGenerator/GenerationReport.cs) para decidir se deve gerar o sketch:
+
+```csharp
+GenerationReport report = INOGenerator.Analyze(plants, supervisors, options);
+foreach (var diagnostic in report.Diagnostics)
+    Console.WriteLine($"{diagnostic.Severity} {diagnostic.Code}: {diagnostic.Message}");
+
+if (report.IsValid)
+{
+    GenerationResult result = INOGenerator.Generate(plants, supervisors, options);
+    Console.WriteLine($"{result.WrittenFiles.Count} arquivos em {result.OutputDirectory}");
+}
+```
+
+`IsValid` indica ausência de erros, não ausência de avisos. `Analysis` informa os estados conjuntos explorados, a controlabilidade, o não bloqueio e a ausência de impasses, ciclos não controláveis e conflitos modulares. Cada verificação pode retornar `Verified`, `Violated`, `Inconclusive` ou `Skipped`. Quando `StateBoundReached` é verdadeiro, a exploração ficou incompleta. Consulte `Diagnostics` e, quando disponível, a sequência de eventos em `CounterexampleTrace`.
+
+`Memory` compara as estimativas de Flash, near-PROGMEM, RAM e pico da pilha com os orçamentos do alvo. `Automata` detalha as tabelas de cada autômato; `FlashBytesSaved` compara o total com a representação densa. Confirme o uso real de memória na compilação do firmware. `Generate` também retorna o relatório em `result.Report`. Chamado diretamente, pode gravar mesmo com violações comportamentais ou estimativas acima do orçamento; erros estruturais e limites rígidos de capacidade geram exceções.
+
+### Compressão em Flash e geração de tabelas
+
+As transições sempre usam CSR. `TableCompression` define como representar os eventos habilitados em cada estado:
+
+| CLI | `TableCompressionMode` | Representação |
+| --- | --- | --- |
+| `auto` | `Auto` | Escolhe por autômato conforme a densidade das transições e o tamanho das máscaras. |
+| `none` | `None` | Grava uma máscara por estado. |
+| `dedup` | `DeduplicatedMasks` | Compartilha máscaras idênticas e grava um índice por estado. |
+| `csr` | `CsrDerived` | Deriva os eventos habilitados das transições CSR em execução, sem gravar máscaras por estado. |
+
+`Analyze` e `Generate` usam `Auto` por padrão. Por compatibilidade, `ConvertDEStoINO` mantém as máscaras densas se `TableCompression` não for definida explicitamente.
+
+O gerador fixa a ordem dos eventos e dos autômatos antes de construir as tabelas em paralelo (*parallel lowering*). A emissão de `ScGeneratedModel.cpp` é incremental (*streaming*): as tabelas são escritas diretamente no fluxo de saída, sem montar todo o fonte em uma única string. Para modelos grandes, `--no-label-comments` reduz o texto gerado sem alterar as transições.
+
 ### Referência de [GeneratorOptions](src/ArduinoGenerator/GeneratorOptions.cs)
 
 | Propriedade | Padrão | Efeito |
@@ -98,6 +180,11 @@ INOGenerator.ConvertDEStoINO(plants, supervisors, options);
 | `SketchName` | Nome da pasta | Nome do sketch, com ou sem `.ino`. O gerador normaliza o nome para um identificador C++. |
 | `TemplateDirectory` / `TemplatesDirectory` | `null` | Dois nomes para a mesma opção. Se informada, a pasta substitui os templates incorporados e deve conter todos os arquivos necessários. |
 | `Target` | `Auto` | Detecta a plataforma na compilação do firmware ou define o alvo conforme a tabela de plataformas. |
+| `TableCompression` | `Auto` | Seleciona a representação das máscaras por estado em `Analyze` e `Generate`. |
+| `MaxAnalysisStates` | `50000` | Limite de estados conjuntos; `0` desativa a análise comportamental. |
+| `EnableParallelLowering` | `true` | Constrói as tabelas dos autômatos em paralelo. |
+| `EmitLabelComments` | `true` | Inclui comentários com rótulos de estados e nomes de autômatos. |
+| `AllowSupervisorOnlyEvents` | `true` | Aceita eventos exclusivos de supervisores; `false` rejeita esses eventos na validação. |
 | `DefaultTriggerMode` | `Rising` | `Rising` e `Falling` detectam bordas de subida e descida. `LevelHigh` e `LevelLow` repetem o evento a cada leitura no nível ativo. |
 | `DefaultDebounceMs` | `20` | Tempo de estabilização da entrada, em milissegundos. |
 | `MaxTransitionsPerCycle` | `1` | Limite de transições por ciclo do motor. Com `0`, o limite é 255. |
@@ -131,7 +218,7 @@ INOGenerator.ConvertDEStoINO(plants, supervisors, options);
 - `csrEvents` contém os IDs dos eventos em ordem crescente dentro de cada linha. `csrTargets` contém os estados de destino nas mesmas posições. O motor faz busca linear em linhas de até oito transições e busca binária nas demais.
 - `SC_MAX_TRANSITIONS` é o maior número de transições de um único autômato. Até 255, `ScTransitionOffset` ocupa 8 bits; de 256 a 65.535, ocupa 16 bits. Esse valor não é o limite de execuções por ciclo (`SC_MAX_TRANSITIONS_PER_CYCLE`).
 
-As máscaras de alfabeto, de eventos habilitados por estado e de eventos controláveis e não controláveis usam `SC_EVENT_BYTES = max(1, ceil(SC_NUM_EVENTS / 8))` bytes em Flash. O evento 0 ocupa o bit menos significativo do primeiro byte. Na RAM, `ScEventMask` usa bytes (`uint8_t`) no AVR e palavras de 32 bits (`uint32_t`) quando `SC_ARCH_32BIT` está ativo, inclusive no ESP8266 e no ESP32. `scMaskFromProgmem` monta as palavras a partir dos bytes e zera o espaço restante na última palavra. Por exemplo, com 33 eventos são cinco bytes em Flash e duas palavras de 32 bits na RAM do ESP32.
+Cada máscara gravada em Flash (alfabeto, eventos habilitados, controláveis ou não controláveis) usa `SC_EVENT_BYTES = max(1, ceil(SC_NUM_EVENTS / 8))` bytes. O evento 0 ocupa o bit menos significativo do primeiro byte. Na RAM, `ScEventMask` usa bytes (`uint8_t`) no AVR e palavras de 32 bits (`uint32_t`) quando `SC_ARCH_32BIT` está ativo, inclusive no ESP8266 e no ESP32. `scMaskFromProgmem` monta as palavras a partir dos bytes e zera o espaço restante na última palavra. Por exemplo, com 33 eventos são cinco bytes em Flash e duas palavras de 32 bits na RAM do ESP32.
 
 Na composição paralela, só entram eventos presentes em pelo menos uma planta. Todas as plantas que conhecem o evento devem habilitá-lo. Cada supervisor modular restringe apenas o próprio alfabeto. O motor processa ocorrências não controláveis em FIFO, verifica a possibilidade na planta sem veto do supervisor e depois escolhe solicitações controláveis permitidas. O padrão `RoundRobin` continua após o último evento executado. `DeterministicPriority` usa os nomes originais em ordem de preferência e depois IDs crescentes. Monitore `scEngine.queueOverflowCount()` para detectar perdas.
 
@@ -156,11 +243,12 @@ Na raiz do repositório, com o SDK do .NET 8, Bash e `g++` com suporte a C++17, 
 
 ```bash
 dotnet build ArduinoGenerator.sln --configuration Release
-dotnet test ArduinoGenerator.sln --configuration Release --no-build --verbosity normal
+dotnet test ArduinoGenerator.sln --configuration Release --no-build --filter FullyQualifiedName~CliTests
+dotnet test ArduinoGenerator.sln --configuration Release --no-build --filter 'FullyQualifiedName!~CliTests' --verbosity normal
 bash tests/cpp/run_tests.sh
 ```
 
-O primeiro comando restaura os pacotes NuGet e compila a solução. O segundo executa os testes xUnit, que usam `g++` com C++17 para compilar e executar os sketches no host e com mocks de AVR, ESP8266, todas as variantes ESP32 da tabela e Arduino genérico. O script C++ testa o motor separadamente. Nenhuma etapa exige placas físicas.
+Compile a solução inteira antes dos testes: [CliTests](tests/ArduinoGenerator.Tests/CliTests.cs) exporta modelos com o UltraDES, executa a DLL da CLI em outro processo e verifica os relatórios, os códigos de saída e os arquivos gerados. O segundo filtro executa os demais testes xUnit, incluindo a compilação e execução dos sketches com `g++` no host e com mocks de AVR, ESP8266, todas as variantes ESP32 da tabela e Arduino genérico. O script C++ testa o motor separadamente. Nenhuma etapa exige placas físicas.
 
 O GitHub Actions executa essas etapas em `ubuntu-latest` a cada push em `main` ou `feat/**` e em pull requests.
 

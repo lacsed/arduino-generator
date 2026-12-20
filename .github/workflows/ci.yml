@@ -18,9 +18,11 @@ jobs:
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: '8.0.x'
-      - name: Compilar a solução
+      - name: Compilar a solução, incluindo ArduinoGenerator.Cli
         run: dotnet build ArduinoGenerator.sln --configuration Release
-      - name: Executar os testes .NET
-        run: dotnet test ArduinoGenerator.sln --configuration Release --no-build --verbosity normal
+      - name: Testar a CLI de ponta a ponta
+        run: dotnet test ArduinoGenerator.sln --configuration Release --no-build --filter FullyQualifiedName~CliTests
+      - name: Executar os demais testes .NET
+        run: dotnet test ArduinoGenerator.sln --configuration Release --no-build --filter 'FullyQualifiedName!~CliTests' --verbosity normal
       - name: Executar os testes C++ no host e com mocks de AVR e ESP32
         run: bash tests/cpp/run_tests.sh
