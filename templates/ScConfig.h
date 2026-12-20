@@ -37,6 +37,8 @@ typedef uint8_t ScEventId;
 #else
 typedef uint16_t ScEventId;
 #endif
+#define SC_INVALID_EVENT ((ScEventId)~(ScEventId)0)
+
 #if SC_MAX_STATES <= 255U
 typedef uint8_t ScStateId;
 #else

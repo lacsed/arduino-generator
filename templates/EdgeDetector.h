@@ -3,6 +3,11 @@
 #include "ScConfig.h"
 
 enum class ScTriggerMode : uint8_t { Rising = 0, Falling = 1, LevelHigh = 2, LevelLow = 3 };
+enum ScBootPolicy : uint8_t {
+    SC_BOOT_IGNORE_UNTIL_RELEASED = 0,
+    SC_BOOT_EMIT_IF_ACTIVE = 1,
+    SC_BOOT_FAULT_IF_ACTIVE = 2
+};
 
 struct ScInputChannel {
     uint32_t lastChangeMs;
@@ -12,15 +17,29 @@ struct ScInputChannel {
     bool lastRawState;
     bool initialized;
     bool pending;
+    ScBootPolicy bootPolicy;
+    bool bootFault;
+    bool waitingForRelease;
 };
 
-inline void scInputInit(ScInputChannel& ch, ScTriggerMode mode, uint16_t debounceMs,
-                        bool initialLevel = false, uint32_t nowMs = 0) {
-    ch = {nowMs, debounceMs, mode, initialLevel, initialLevel, true, false};
+inline bool scInputActive(ScTriggerMode mode, bool level) {
+    return (mode == ScTriggerMode::Rising || mode == ScTriggerMode::LevelHigh) ? level : !level;
 }
 
+inline void scInputInit(ScInputChannel& ch, ScTriggerMode mode, uint16_t debounceMs,
+                        bool initialLevel = false, uint32_t nowMs = 0,
+                        ScBootPolicy bootPolicy = SC_BOOT_IGNORE_UNTIL_RELEASED) {
+    const bool active = scInputActive(mode, initialLevel);
+    ch = {nowMs, debounceMs, mode, initialLevel, initialLevel, true,
+          active && bootPolicy == SC_BOOT_EMIT_IF_ACTIVE, bootPolicy,
+          active && bootPolicy == SC_BOOT_FAULT_IF_ACTIVE,
+          active && bootPolicy != SC_BOOT_EMIT_IF_ACTIVE};
+}
+
+inline bool scInputHasBootFault(const ScInputChannel& ch) { return ch.bootFault; }
+
 inline bool scInputUpdate(ScInputChannel& ch, bool rawLevel, uint32_t nowMs) {
-    if (!ch.initialized) scInputInit(ch, ch.mode, ch.debounceMs, rawLevel, nowMs);
+    if (!ch.initialized) scInputInit(ch, ch.mode, ch.debounceMs, rawLevel, nowMs, ch.bootPolicy);
     if (rawLevel != ch.lastRawState) {
         ch.lastRawState = rawLevel;
         ch.lastChangeMs = nowMs;
@@ -28,6 +47,12 @@ inline bool scInputUpdate(ScInputChannel& ch, bool rawLevel, uint32_t nowMs) {
     const uint32_t elapsed = nowMs - ch.lastChangeMs;
     const bool changed = rawLevel != ch.stableState && elapsed >= ch.debounceMs;
     if (changed) ch.stableState = rawLevel;
+
+    // A held level must not synthesize an event on the first poll after boot.
+    if (ch.waitingForRelease) {
+        if (changed) ch.waitingForRelease = false;
+        return false;
+    }
 
     switch (ch.mode) {
         case ScTriggerMode::Rising:    return changed && ch.stableState;

@@ -1,5 +1,7 @@
 #include "Automaton.h"
 
+using sc_detail::readTable;
+
 ScAutomaton::ScAutomaton() = default;
 
 ScAutomaton::ScAutomaton(const ScAutomatonDesc* desc) {
@@ -11,8 +13,9 @@ void ScAutomaton::attach(const ScAutomatonDesc* desc) {
     reset(false);
 }
 
-void ScAutomaton::reset(bool callEnter) {
+void ScAutomaton::reset(bool callEnter, uint32_t nowMs) {
     state_ = desc_ ? desc_->initialState : 0;
+    stateEnteredAtMs_ = nowMs;
     if (callEnter) invokeEnterHook(state_);
 }
 
@@ -22,11 +25,6 @@ void ScAutomaton::getAlphabet(ScEventMask& out) const {
 }
 
 namespace {
-template <typename T>
-inline T readTable(const T* entry) {
-    return sizeof(T) == 1 ? SC_READ_BYTE(entry) : SC_READ_WORD(entry);
-}
-
 inline const uint8_t* enabledRow(const ScAutomatonDesc& desc, ScStateId state) {
     const ScStateId row = desc.enabledRowIndex ? readTable(desc.enabledRowIndex + state) : state;
     return desc.enabledByState + static_cast<uint32_t>(row) * SC_EVENT_BYTES;
@@ -100,13 +98,15 @@ ScApplyResult ScAutomaton::tryResolveEvent(ScEventId eventId, ScStateId& nextSta
     return ScApplyResult::Applied;
 }
 
-void ScAutomaton::commitState(ScStateId nextState) {
-    if (desc_ && nextState < desc_->numStates) state_ = nextState;
+void ScAutomaton::commitState(ScStateId nextState, uint32_t nowMs) {
+    if (!desc_ || nextState >= desc_->numStates) return;
+    state_ = nextState;
+    stateEnteredAtMs_ = nowMs;
 }
 
-void ScAutomaton::commitState(ScStateId nextState, bool& changed, ScStateId& previous) {
+void ScAutomaton::commitState(ScStateId nextState, bool& changed, ScStateId& previous, uint32_t nowMs) {
     previous = state_;
-    commitState(nextState);
+    commitState(nextState, nowMs);
     changed = state_ != previous;
 }
 
@@ -118,11 +118,11 @@ void ScAutomaton::invokeEnterHook(ScStateId current) {
     if (desc_ && desc_->onEnterState) desc_->onEnterState(current);
 }
 
-bool ScAutomaton::applyEvent(ScEventId eventId) {
+bool ScAutomaton::applyEvent(ScEventId eventId, uint32_t nowMs) {
     ScStateId next, previous;
     if (tryResolveEvent(eventId, next) != ScApplyResult::Applied) return false;
     bool changed;
-    commitState(next, changed, previous);
+    commitState(next, changed, previous, nowMs);
     if (changed) {
         invokeExitHook(previous);
         invokeEnterHook(next);

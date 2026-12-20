@@ -46,25 +46,28 @@ public:
     ScAutomaton();
     explicit ScAutomaton(const ScAutomatonDesc* desc);
     void attach(const ScAutomatonDesc* desc);
-    void reset(bool callEnter = true);
+    void reset(bool callEnter = true, uint32_t nowMs = 0);
     ScStateId currentState() const { return state_; }
+    uint32_t stateEnteredAtMs() const { return stateEnteredAtMs_; }
     void getAlphabet(ScEventMask& out) const;
     void getEnabledEvents(ScEventMask& out) const;
     ScApplyResult tryResolveEvent(ScEventId eventId, ScStateId& nextState) const;
     ScApplyResult resolveEvent(ScEventId eventId, ScStateId& nextState) const {
         return tryResolveEvent(eventId, nextState);
     }
-    void commitState(ScStateId nextState);
-    void commitState(ScStateId nextState, bool& changed, ScStateId& previous);
+    void commitState(ScStateId nextState, uint32_t nowMs = 0);
+    void commitState(ScStateId nextState, bool& changed, ScStateId& previous, uint32_t nowMs = 0);
     void invokeExitHook(ScStateId previous);
     void invokeEnterHook(ScStateId current);
-    bool applyEvent(ScEventId eventId);
+    bool applyEvent(ScEventId eventId, uint32_t nowMs = 0);
     void runLoop();
 
 private:
     friend class ScEngine;
     const ScAutomatonDesc* desc_ = nullptr;
+    uint32_t stateEnteredAtMs_ = 0;
     ScStateId state_ = 0;
     // Holds the target during resolution, then the old state during notification.
     ScStateId pendingState_ = 0;
+    bool pendingTransition_ = false;
 };

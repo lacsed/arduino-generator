@@ -175,11 +175,21 @@
 #define SC_PROGMEM PROGMEM
 #define SC_READ_BYTE(addr) pgm_read_byte(addr)
 #define SC_READ_WORD(addr) pgm_read_word(addr)
+#define SC_READ_DWORD(addr) pgm_read_dword(addr)
 #else
 #define SC_PROGMEM
 #define SC_READ_BYTE(addr) (*(const uint8_t*)(addr))
 #define SC_READ_WORD(addr) (*(const uint16_t*)(addr))
+#define SC_READ_DWORD(addr) (*(const uint32_t*)(addr))
 #endif
+
+namespace sc_detail {
+template <typename T>
+inline T readTable(const T* entry) {
+    static_assert(sizeof(T) == 1 || sizeof(T) == 2, "expected a byte or word table");
+    return sizeof(T) == 1 ? SC_READ_BYTE(entry) : SC_READ_WORD(entry);
+}
+} // namespace sc_detail
 
 #if SC_PLATFORM_ESP32 || SC_PLATFORM_ESP8266
 #define SC_IRAM_ATTR IRAM_ATTR

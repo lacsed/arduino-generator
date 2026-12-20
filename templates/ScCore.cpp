@@ -20,17 +20,18 @@ ScEngine::ScEngine(ScAutomaton* plants, size_t numPlants, ScAutomaton* superviso
     }
 }
 
-void ScEngine::reset(bool invokeEnterHooks) {
+void ScEngine::reset(bool invokeEnterHooks, uint32_t nowMs) {
     if (inStep_ || inReset_) return;
     inReset_ = true;
     queue_.clear();
-    scMaskZero(requests_);
+    clearAllControllableRequests();
     rrCursor_ = 0;
     clearFault();
     supervisorFaultCount_ = 0;
     impossibleEventCount_ = 0;
-    for (size_t i = 0; i < numPlants_; ++i) plants_[i].reset(false);
-    for (size_t i = 0; i < numSupervisors_; ++i) supervisors_[i].reset(false);
+    invalidPolicyPickCount_ = 0;
+    for (size_t i = 0; i < numPlants_; ++i) plants_[i].reset(false, nowMs);
+    for (size_t i = 0; i < numSupervisors_; ++i) supervisors_[i].reset(false, nowMs);
     plantCacheDirty_ = true;
     supCacheDirty_ = true;
     if (invokeEnterHooks) {
@@ -39,6 +40,44 @@ void ScEngine::reset(bool invokeEnterHooks) {
             supervisors_[i].invokeEnterHook(supervisors_[i].currentState());
     }
     inReset_ = false;
+}
+
+void ScEngine::arm() {
+    if (supervisorFaulted_) return;
+    // Do not replay commands issued while the actuators were disarmed.
+    if (!armed_) clearAllControllableRequests();
+    armed_ = true;
+    lastSafeReason_ = SC_SAFE_NONE;
+}
+
+void ScEngine::disarm(ScSafeReason reason) {
+    armed_ = false;
+    lastSafeReason_ = reason;
+    clearAllControllableRequests();
+    if (config_.onSafeOutputs) config_.onSafeOutputs(reason);
+}
+
+void ScEngine::clearFault() {
+    supervisorFaulted_ = false;
+    if (lastSafeReason_ == SC_SAFE_SUPERVISOR_DESYNC || lastSafeReason_ == SC_SAFE_STATE_TIMEOUT)
+        lastSafeReason_ = SC_SAFE_NONE;
+}
+
+void ScEngine::checkStateTimeouts(uint32_t nowMs) {
+    if (!armed_ || supervisorFaulted_ || !config_.timeoutRules) return;
+    for (uint16_t i = 0; i < config_.timeoutRuleCount; ++i) {
+        const ScStateTimeoutRule& rule = config_.timeoutRules[i];
+        const uint8_t index = SC_READ_BYTE(&rule.automatonIndex);
+        if (index >= numPlants_) continue;
+        const ScAutomaton& plant = plants_[index];
+        if (plant.currentState() != sc_detail::readTable(&rule.stateId)) continue;
+        const uint32_t elapsed = nowMs - plant.stateEnteredAtMs();
+        if (elapsed < SC_READ_DWORD(&rule.timeoutMs)) continue;
+        supervisorFaulted_ = true;
+        lastSafeReason_ = SC_SAFE_STATE_TIMEOUT;
+        if (config_.onSafeOutputs) config_.onSafeOutputs(SC_SAFE_STATE_TIMEOUT);
+        break;
+    }
 }
 
 // A component only constrains events in its own alphabet.
@@ -108,15 +147,25 @@ void ScEngine::setControllableRequests(const ScEventMask& requests) {
     scMaskAnd(requests_, requests, controllableMask_);
 }
 
-bool ScEngine::selectControllable(ScEventId& eventId) {
-    if (supervisorFaulted_ || scMaskIsZero(requests_)) return false;
+bool ScEngine::selectControllable(ScEventId& eventId, uint32_t nowMs) {
+    if (!armed_ || supervisorFaulted_ || scMaskIsZero(requests_)) return false;
     ScEventMask candidates;
     computeEnabledEvents(candidates);
+    scMaskAnd(candidates, candidates, controllableMask_);
     scMaskAnd(candidates, candidates, requests_);
+    if (scMaskIsZero(candidates)) return false;
 
     const bool roundRobin = config_.controllablePolicy == ScPriorityPolicy::RoundRobin;
-    if (!roundRobin && config_.controllablePriorityOrder) {
-        if (scMaskIsZero(candidates)) return false;
+    if (config_.controllablePolicy == ScPriorityPolicy::DynamicPolicy && config_.chooseFn) {
+        const ScEventId pick = config_.chooseFn(candidates, *this, nowMs);
+        if (!armed_ || supervisorFaulted_ || pick == SC_INVALID_EVENT) return false;
+        if (pick < SC_NUM_EVENTS && scMaskGetBit(candidates, pick)) {
+            eventId = pick;
+            return true;
+        }
+        ++invalidPolicyPickCount_;  // Fall through to ascending IDs, ignoring any priority list.
+    } else if (config_.controllablePolicy == ScPriorityPolicy::DeterministicPriority &&
+               config_.controllablePriorityOrder) {
         for (size_t i = 0; i < config_.controllablePriorityCount; ++i) {
             const ScEventId id = config_.controllablePriorityOrder[i];
             if (scMaskGetBit(candidates, id)) {
@@ -142,17 +191,20 @@ bool ScEngine::resolveGroup(ScAutomaton* machines, size_t count, ScEventId event
     bool complete = true;
     for (size_t i = 0; i < count; ++i) {
         ScAutomaton& machine = machines[i];
-        if (machine.tryResolveEvent(eventId, machine.pendingState_) == ScApplyResult::MissingTransition)
-            complete = false;
+        const ScApplyResult result = machine.tryResolveEvent(eventId, machine.pendingState_);
+        machine.pendingTransition_ = result == ScApplyResult::Applied;
+        if (result == ScApplyResult::MissingTransition) complete = false;
     }
     return complete;
 }
 
-void ScEngine::commitGroup(ScAutomaton* machines, size_t count) {
+void ScEngine::commitGroup(ScAutomaton* machines, size_t count, uint32_t nowMs) {
     for (size_t i = 0; i < count; ++i) {
         ScAutomaton& machine = machines[i];
+        // Self-loops count as progress, but events outside this alphabet do not.
+        if (!machine.pendingTransition_) continue;
         const ScStateId previous = machine.currentState();
-        machine.commitState(machine.pendingState_);
+        machine.commitState(machine.pendingState_, nowMs);
         machine.pendingState_ = previous;
     }
 }
@@ -173,16 +225,17 @@ bool ScEngine::execute(ScEventId eventId, uint32_t nowMs) {
         return false;
     if (!supervisorsReady) {
         supervisorFaulted_ = true;
+        lastSafeReason_ = SC_SAFE_SUPERVISOR_DESYNC;
         ++supervisorFaultCount_;  // One discrepancy per occurrence, not per supervisor.
     }
-    commitGroup(supervisors_, numSupervisors_);
-    commitGroup(plants_, numPlants_);
+    commitGroup(supervisors_, numSupervisors_, nowMs);
+    commitGroup(plants_, numPlants_, nowMs);
     plantCacheDirty_ = true;
     supCacheDirty_ = true;
 
     notifyGroup(supervisors_, numSupervisors_);
     notifyGroup(plants_, numPlants_);
-    if (!supervisorsReady && config_.onSafeOutputs) config_.onSafeOutputs();
+    if (!supervisorsReady && config_.onSafeOutputs) config_.onSafeOutputs(SC_SAFE_SUPERVISOR_DESYNC);
     if (config_.onEventExecuted) config_.onEventExecuted(eventId, nowMs);
     return true;
 }
@@ -194,6 +247,7 @@ uint8_t ScEngine::step(uint32_t nowMs) {
 uint8_t ScEngine::stepWithIngress(uint32_t nowMs, bool (*receive)(ScEventId&)) {
     if (inStep_ || inReset_) return 0;
     inStep_ = true;
+    checkStateTimeouts(nowMs);
     // Zero removes the configured limit, up to the representable return count.
     const uint8_t limit = config_.maxTransitionsPerCycle ? config_.maxTransitionsPerCycle : UINT8_MAX;
     uint8_t fired = 0;
@@ -210,13 +264,14 @@ uint8_t ScEngine::stepWithIngress(uint32_t nowMs, bool (*receive)(ScEventId&)) {
                 continue;
             }
         } else {
-            if (!selectControllable(eventId)) break;
+            if (!selectControllable(eventId, nowMs)) break;
             clearControllableRequest(eventId);
             if (!execute(eventId, nowMs)) break;
         }
         ++fired;
     }
     for (size_t i = 0; i < numPlants_; ++i) plants_[i].runLoop();
+    if (config_.requestPolicy == ScRequestPolicy::SingleCycle) clearAllControllableRequests();
     inStep_ = false;
     return fired;
 }
